@@ -112,7 +112,7 @@ The installer:
 ### One command — public access (browser direct, with admin password)
 
 ```bash
-sudo bash -c 'curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/install.sh -o /tmp/mg.sh && bash /tmp/mg.sh --public'
+curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/install.sh | sudo bash -s -- --public
 ```
 
 This binds Grafana on `0.0.0.0:3000` and opens UFW `:3000/tcp`. The installer prints the URL + auto-generated admin password at the end:
@@ -286,7 +286,7 @@ PUBLIC_RPC_URL=https://testnet-rpc.monad.xyz
 
 The `monad_ch_*` signals are computed by diffing two scrapes of the node's own metrics
 endpoint. The exporter reads it from `CH_ENDPOINT`, defaulting to
-`http://host.docker.internal:9143/metrics`. Point it elsewhere for a split deployment:
+`http://host.docker.internal:9143/metrics`. The split installer uses the configured node host. To override its endpoint:
 
 ```yaml
 # docker-compose.yml, monad-rpc-exporter service

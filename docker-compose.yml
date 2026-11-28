@@ -68,6 +68,8 @@ services:
   # (no hostmetrics receiver). Runs with network_mode: host + pid: host so
   # /proc reads see the real host kernel, not the container namespace.
   node-exporter:
+    deploy:
+      replicas: ${NODE_EXPORTER_REPLICAS:-1}
     image: prom/node-exporter:v1.8.2
     container_name: node-exporter
     restart: unless-stopped
@@ -125,11 +127,15 @@ services:
       - ./exporter:/app:ro
     command: ["python", "/app/exporter.py"]
     environment:
+      # Prometheus reaches the exporter over its container network. The host port stays loopback-only.
+      - EXPORTER_BIND=0.0.0.0
+      - DEPLOY_ROLE=${DEPLOY_ROLE:-all-in-one}
+      - MONAD_SERVICES=${MONAD_SERVICES:-}
       - LOCAL_RPC_URL=${LOCAL_RPC_URL:-http://host.docker.internal:8080}
       - PUBLIC_RPC_URL=${PUBLIC_RPC_URL:-https://testnet-rpc.monad.xyz}
       # The node's own metrics endpoint, diffed between scrapes to derive monad_ch_*.
       # Unreachable here costs only those signals; the rest of the exporter is unaffected.
-      - CH_ENDPOINT=${CH_ENDPOINT:-http://host.docker.internal:9143/metrics}
+      - CH_ENDPOINT=${CH_ENDPOINT:-http://${NODE_HOST:-host.docker.internal}:9143/metrics}
     ports:
       - "127.0.0.1:9101:9101"
     networks: [monitoring]

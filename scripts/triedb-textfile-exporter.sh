@@ -58,19 +58,19 @@ to_bytes() {
 }
 
 finish() {   # $1 = 0|1 probe_ok
-  printf 'monad_triedb_probe_ok %s\n' "$1" >>"$TMP"
+  printf 'monad_triedb_probe_ok %s\n' "$1" >>"$TMP" || exit 1
   # Refuse to publish a truncated file (ENOSPC on /): a file missing probe_ok would make the
   # "probe failing" rule silently unable to fire.
   if [[ ! -s "$TMP" ]] || ! grep -q '^monad_triedb_probe_ok ' "$TMP"; then
     rm -f "$TMP"; trap - EXIT; exit 1
   fi
-  chmod 0644 "$TMP"    # node_exporter reads this from its container; mktemp gives 0600
-  mv -f "$TMP" "$OUT"
+  chmod 0644 "$TMP" || exit 1
+  mv -fT -- "$TMP" "$OUT" || exit 1
   trap - EXIT
   exit 0
 }
 
-emit_header
+emit_header || exit 1
 
 if ! command -v monad-mpt >/dev/null 2>&1 || [[ ! -e "$TRIEDB_DEV" ]]; then
   # No device or no tool: publish probe_ok=0 and NOTHING else. Absence of the capacity series
@@ -116,7 +116,7 @@ for line in "${lines[@]}"; do
     printf 'monad_triedb_capacity_bytes{device="%s"} %s\n' "$dev" "$cap_b"
     printf 'monad_triedb_used_bytes{device="%s"} %s\n'     "$dev" "$use_b"
     printf 'monad_triedb_used_ratio{device="%s"} %s\n'     "$dev" "$ratio"
-  } >>"$TMP"
+  } >>"$TMP" || exit 1
 done
 
 finish 1

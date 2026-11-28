@@ -40,26 +40,19 @@ groups:
           summary: "Monad otelcol metrics endpoint is down"
           description: "Prometheus cannot scrape host.docker.internal:8889 for 3m."
 
-      # Upstream validators are the peers that feed this full-node proposals.
-      # Below ~3 a full-node risks the "local timeout deadlock" (stops receiving
-      # proposals, freezes, can't self-recover). This is the FUNCTIONAL signal —
-      # more reliable than raw session count, which bursts/prunes around restarts.
-      # Retuned 2026-07-30. 7 days of live data: min 1 · p05 2 · p50 3 · avg 2.92 · max 5.
-      # The old threshold of 3 sat exactly on the MEDIAN — half the time the value is at or
-      # below it. It happened not to fire here only because `for: 15m` absorbed the dips
-      # (0 firing windows in 7 days), but a node that dips slightly longer would page
-      # constantly. 2 is below p05 and still catches a genuine collapse to 0-1.
+      # Secondary RaptorCast upstreams feed full nodes. Active validators
+      # receive proposals through primary RaptorCast. A missing role metric
+      # keeps the warning armed for the corresponding telemetry series.
       - alert: MonadUpstreamValidatorsLow
-        expr: monad_peer_disc_num_upstream_validators < 2
+        expr: >-
+          (monad_peer_disc_num_upstream_validators < 2) unless on (job, instance, network, service_name, service_version, secp_key) (monad_state_node_state_self_stake_bps > 0)
         for: 30m
         labels:
           severity: warning
         annotations:
-          summary: "Monad node has <3 upstream validators ({{ $value }})"
+          summary: "Monad node has fewer than 2 upstream validators ({{ $value }})"
           description: >-
-            num_upstream_validators={{ $value }} for 15m. Below ~3 a full-node
-            can stop receiving proposals and hit the local-timeout deadlock that
-            only a restart recovers. Tune to your network's healthy value.
+            Upstream validators have remained below 2 for 30m. Check secondary RaptorCast subscriptions, peer sessions and block progress. A positive active consensus weight exempts this node from the upstream check.
 
       # Session working-set collapsed toward single digits (but not yet <5).
       # Catches a genuine decay BEFORE it trips the <5 MonadPeerSessionsCollapsed
@@ -86,7 +79,7 @@ groups:
             transport_sessions={{ $value }} for 30m, below this node's healthy
             working set. Signal of a peering/session-management slide toward
             isolation; a monad-bft restart typically restores it. If it recurs,
-            report it. Tune the threshold (15) to your node's observed baseline.
+            report it. Tune the threshold (8) to your node's observed baseline.
 
   # ---------------------------------------------------------------------------
   # Liveness. Added after the 2026-07 audit: the stack shipped five rules, all

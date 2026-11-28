@@ -14,7 +14,7 @@ QUIET=0; JSON=0
 for arg in "$@"; do
   case "$arg" in
     --quiet) QUIET=1 ;;
-    --json)  JSON=1 ;;
+    --json)  JSON=1; QUIET=1 ;;
     -h|--help) echo "Usage: $0 [--quiet] [--json]"; exit 0 ;;
   esac
 done
@@ -36,19 +36,13 @@ check() {
       [[ $QUIET -eq 0 ]] && echo "⚠ $name${detail:+: $detail}" >&2 ;;
     *)
       EXIT=1
-      [[ $QUIET -eq 0 ]] && echo "✗ $name: $detail" >&2 ;;
+      [[ $JSON -eq 1 ]] || echo "✗ $name: $detail" >&2 ;;
   esac
 }
 
 # 1. Containers up — try docker, fall back if no perms (rely on Prometheus targets instead)
-docker_ps_output=""
-if docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null > /tmp/.hc-docker-ps; then
-  docker_ps_output=$(cat /tmp/.hc-docker-ps); rm -f /tmp/.hc-docker-ps
-elif sudo -n docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null > /tmp/.hc-docker-ps; then
-  docker_ps_output=$(cat /tmp/.hc-docker-ps); rm -f /tmp/.hc-docker-ps
-fi
-
-if [[ -n "$docker_ps_output" ]]; then
+if docker_ps_output=$(docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null) ||
+   docker_ps_output=$(sudo -n docker ps --format '{{.Names}} {{.Status}}' 2>/dev/null); then
   for c in prometheus grafana monad-rpc-exporter; do
     if echo "$docker_ps_output" | grep -q "^${c} Up"; then
       check "container.$c" "ok" "running"

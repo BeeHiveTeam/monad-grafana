@@ -1,0 +1,24 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'monad_peer_disc_num_upstream_validators{instance="validator"}'
+        values: '0+0x40'
+      - series: 'monad_state_node_state_self_stake_bps{instance="validator"}'
+        values: '49+0x40'
+      - series: 'monad_peer_disc_num_upstream_validators{instance="full"}'
+        values: '1+0x40'
+      - series: 'monad_state_node_state_self_stake_bps{instance="full"}'
+        values: '0+0x40'
+      - series: 'monad_peer_disc_num_upstream_validators{instance="unknown"}'
+        values: '0+0x40'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="MonadUpstreamValidatorsLow",alertstate="firing"}'
+        eval_time: 31m
+        exp_samples:
+          - labels: 'ALERTS{alertname="MonadUpstreamValidatorsLow",alertstate="firing",instance="full",severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="MonadUpstreamValidatorsLow",alertstate="firing",instance="unknown",severity="warning"}'
+            value: 1

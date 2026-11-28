@@ -92,7 +92,10 @@ def _unit_exists(name):
     return False
 
 _want = os.environ.get('MONAD_SERVICES', '').strip()
-if _want:
+if os.environ.get('DEPLOY_ROLE') == 'split-monitor':
+    # /proc belongs to the monitoring server. It cannot establish remote service health.
+    SERVICE_COMMS = []
+elif _want:
     _wanted = {x.strip() for x in _want.split(',') if x.strip()}
     SERVICE_COMMS = [(s, c) for s, c in _ALL_SERVICE_COMMS if s in _wanted]
 else:
@@ -106,7 +109,7 @@ SERVICES = [s for s, _ in SERVICE_COMMS]
 def _rpc(url, method, params=None):
     req = urllib.request.Request(url,
         data=json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params or []}).encode(),
-        headers={'Content-Type':'application/json'})
+        headers={'Content-Type':'application/json', 'User-Agent':'monad-rpc-exporter/1.0'})
     with urllib.request.urlopen(req, timeout=5) as r:
         return json.loads(r.read())['result']
 
@@ -117,12 +120,8 @@ def fetch_chain_id(url):
     return int(_rpc(url, "eth_chainId"), 16)
 
 def fetch_block_ts(url, blk_hex):
-    req = urllib.request.Request(url,
-        data=json.dumps({"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":[blk_hex, False]}).encode(),
-        headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req, timeout=5) as r:
-        b = json.loads(r.read())['result']
-        return int(b['timestamp'], 16) if b else 0
+    block = _rpc(url, "eth_getBlockByNumber", [blk_hex, False])
+    return int(block['timestamp'], 16) if block else 0
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -138,29 +137,30 @@ class H(BaseHTTPRequestHandler):
         # restart while the node was down, healthcheck reported `✓ 0 blocks, ✓ 0s` and exit 0
         # for a dead node. Prometheus treats a missing series correctly (absent() alerts on it),
         # so when we do not know, we publish nothing at all.
-        have_gap = bool(state['local'] and state['public'] and state['chain_match'] == 1)
-        gap = (state['public'] - state['local']) if have_gap else None
-        have_age = bool(state['last_block_ts'])
-        block_age = max(0, int(time.time()) - state['last_block_ts']) if have_age else None
+        sample = state.copy()
+        have_gap = sample['chain_match'] == 1
+        gap = (sample['public'] - sample['local']) if have_gap else None
+        have_age = bool(sample['last_block_ts'])
+        block_age = max(0, int(time.time()) - sample['last_block_ts']) if have_age else None
         body = (
             "# HELP monad_local_block_number Block height of our node\n# TYPE monad_local_block_number gauge\n"
-            f"monad_local_block_number {state['local']}\n"
+            f"monad_local_block_number {sample['local']}\n"
             "# HELP monad_public_block_number Block height of public testnet RPC\n# TYPE monad_public_block_number gauge\n"
-            f"monad_public_block_number {state['public']}\n"
+            f"monad_public_block_number {sample['public']}\n"
             "# HELP monad_sync_gap_blocks Public minus local (positive = we lag)\n# TYPE monad_sync_gap_blocks gauge\n"
             + (f"monad_sync_gap_blocks {gap}\n" if gap is not None else "")
             + "# HELP monad_rpc_local_up Local RPC responded last cycle\n# TYPE monad_rpc_local_up gauge\n"
-            f"monad_rpc_local_up {state['local_ok']}\n"
+            f"monad_rpc_local_up {sample['local_ok']}\n"
             "# HELP monad_rpc_public_up Public RPC responded last cycle\n# TYPE monad_rpc_public_up gauge\n"
-            f"monad_rpc_public_up {state['public_ok']}\n"
+            f"monad_rpc_public_up {sample['public_ok']}\n"
             "# HELP monad_rpc_network_mismatch 1 if local and public RPC are different chains (sync gap suppressed), 0 if same, -1 unknown\n# TYPE monad_rpc_network_mismatch gauge\n"
-            f"monad_rpc_network_mismatch {0 if state['chain_match'] == 1 else (1 if state['chain_match'] == 0 else -1)}\n"
+            f"monad_rpc_network_mismatch {0 if sample['chain_match'] == 1 else (1 if sample['chain_match'] == 0 else -1)}\n"
             "# HELP monad_rpc_exporter_updated_seconds Unix ts of last update\n# TYPE monad_rpc_exporter_updated_seconds gauge\n"
-            f"monad_rpc_exporter_updated_seconds {state['updated_at']}\n"
+            f"monad_rpc_exporter_updated_seconds {sample['updated_at']}\n"
             "# HELP monad_last_block_age_seconds Seconds since latest block was produced (on-chain timestamp)\n# TYPE monad_last_block_age_seconds gauge\n"
             + (f"monad_last_block_age_seconds {block_age}\n" if block_age is not None else "")
             + "# HELP monad_last_block_timestamp Unix ts of latest block (on-chain)\n# TYPE monad_last_block_timestamp gauge\n"
-            f"monad_last_block_timestamp {state['last_block_ts']}\n"
+            f"monad_last_block_timestamp {sample['last_block_ts']}\n"
             "# HELP monad_service_up 1 if the systemd service is running, 0 if not\n# TYPE monad_service_up gauge\n"
             "# HELP monad_service_uptime_seconds Uptime of monad-* systemd service\n# TYPE monad_service_uptime_seconds gauge\n"
         )
@@ -182,27 +182,34 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('Content-Type','text/plain; version=0.0.4'); self.end_headers()
         self.wfile.write(body.encode())
 
+def update_blocks_once():
+    # Publish a complete poll together. Historical heights cannot establish the current gap.
+    sample = dict(local_ok=0, public_ok=0, chain_match=-1)
+    try:
+        n = fetch_block_number(LOCAL_RPC_URL)
+        sample.update(local=n, local_ok=1)
+        ts = fetch_block_ts(LOCAL_RPC_URL, hex(n))
+        if ts:
+            sample['last_block_ts'] = ts
+    except Exception:
+        pass
+    try:
+        sample['public'] = fetch_block_number(PUBLIC_RPC_URL)
+        sample['public_ok'] = 1
+    except Exception:
+        pass
+    if sample['local_ok'] and sample['public_ok']:
+        try:
+            sample['chain_match'] = int(fetch_chain_id(LOCAL_RPC_URL) == fetch_chain_id(PUBLIC_RPC_URL))
+        except Exception:
+            pass
+    sample['updated_at'] = int(time.time())
+    state.update(sample)
+
+
 def updater_blocks():
     while True:
-        try:
-            n = fetch_block_number(LOCAL_RPC_URL)
-            state['local'] = n; state['local_ok'] = 1
-            try:
-                ts = fetch_block_ts(LOCAL_RPC_URL, hex(n))
-                if ts: state['last_block_ts'] = ts
-            except Exception: pass
-        except Exception: state['local_ok'] = 0
-        try:
-            state['public'] = fetch_block_number(PUBLIC_RPC_URL); state['public_ok'] = 1
-        except Exception: state['public_ok'] = 0
-        # Verify local and public RPC are the same network before trusting the
-        # sync gap. A chain_id probe failure leaves chain_match unknown (-1).
-        if state['local_ok'] and state['public_ok']:
-            try:
-                state['chain_match'] = 1 if fetch_chain_id(LOCAL_RPC_URL) == fetch_chain_id(PUBLIC_RPC_URL) else 0
-            except Exception:
-                state['chain_match'] = -1
-        state['updated_at'] = int(time.time())
+        update_blocks_once()
         time.sleep(10)
 
 def updater_uptime():
@@ -240,6 +247,8 @@ def updater_uptime():
                 state['uptime'][svc] = 0
         time.sleep(30)
 
-threading.Thread(target=updater_blocks, daemon=True).start()
-threading.Thread(target=updater_uptime, daemon=True).start()
-HTTPServer(('127.0.0.1', int(os.getenv('EXPORTER_PORT','9101'))), H).serve_forever()
+if __name__ == '__main__':
+    threading.Thread(target=updater_blocks, daemon=True).start()
+    if SERVICE_COMMS:
+        threading.Thread(target=updater_uptime, daemon=True).start()
+    HTTPServer((os.getenv('EXPORTER_BIND', '127.0.0.1'), int(os.getenv('EXPORTER_PORT','9101'))), H).serve_forever()

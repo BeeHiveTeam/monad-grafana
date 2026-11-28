@@ -16,6 +16,7 @@ set -euo pipefail
 PREFIX="${PREFIX:-/opt/monad-grafana}"
 REPO_URL="${REPO_URL:-https://github.com/BeeHiveTeam/monad-grafana.git}"
 LOCAL_RPC_URL="${LOCAL_RPC_URL:-http://host.docker.internal:8080}"
+PUBLIC_RPC_EXPLICIT="${PUBLIC_RPC_URL:+1}"
 PUBLIC_RPC_URL="${PUBLIC_RPC_URL:-https://testnet-rpc.monad.xyz}"
 PUBLIC_ACCESS="${PUBLIC_ACCESS:-0}"      # 1 = bind Grafana on 0.0.0.0:3000 + open UFW :3000/tcp
 # No --dry-run flag sets this; install_triedb_exporter reads it, and under `set -u` an unset
@@ -23,7 +24,6 @@ PUBLIC_ACCESS="${PUBLIC_ACCESS:-0}"      # 1 = bind Grafana on 0.0.0.0:3000 + op
 DRY_RUN="${DRY_RUN:-0}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 ACTION="install"
-LOG_FILE="/tmp/monad-grafana-install-$(date +%Y%m%d-%H%M%S).log"
 
 # Deployment mode — set by prompt_deployment_mode() during interactive install.
 #   MODE  = all-in-one | split
@@ -97,7 +97,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --prefix=*)        PREFIX="${1#*=}";;
     --local-rpc=*)     LOCAL_RPC_URL="${1#*=}";;
-    --public-rpc=*)    PUBLIC_RPC_URL="${1#*=}";;
+    --public-rpc=*)    PUBLIC_RPC_URL="${1#*=}"; PUBLIC_RPC_EXPLICIT=1;;
     --public)          PUBLIC_ACCESS=1;;
     --non-interactive) NON_INTERACTIVE=1;;
     --uninstall)          ACTION="uninstall";;
@@ -437,8 +437,12 @@ check_docker() {
     warn "Docker not installed."
     if confirm_default_yes "Install Docker now via official get.docker.com script?"; then
       info "Downloading and running Docker installer…"
-      curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-      sh /tmp/get-docker.sh >> "$LOG_FILE" 2>&1
+      (
+        installer=$(mktemp)
+        trap 'rm -f -- "$installer"' EXIT
+        curl -fsSL https://get.docker.com -o "$installer"
+        sh "$installer" >> "$LOG_FILE" 2>&1
+      )
       systemctl enable --now docker
       ok "Docker installed."
     else
@@ -673,46 +677,25 @@ configure_prometheus() {
   # Auto-detect testnet vs mainnet via eth_chainId on the local Monad RPC,
   # and write the right network label. Operator override via env:
   #   NETWORK=mainnet sudo ./install.sh
-  local net="${NETWORK:-}"
+  local net="${NETWORK:-${MONAD_NETWORK_DETECTED:-}}"
   if [[ -z "$net" ]]; then
     net=$(detect_monad_network)
   fi
-  if [[ -n "$net" ]]; then
-    # Replace network label everywhere in prometheus.yml: both in
-    # global.external_labels AND in every scrape_configs[].static_configs[].labels
-    # (the latter is what shows up in /api/v1/query results — external_labels
-    # only propagate via federation/remote_write).
-    sed -i -E "s/^([[:space:]]+network:[[:space:]]+).*/\1${net}/" "$prom"
-    ok "Prometheus network label (external + per-job): $net (chain_id-detected)"
-    # Switch PUBLIC_RPC_URL to the matching public endpoint if the operator
-    # didn't pass --public-rpc= explicitly (we left default testnet-rpc.monad.xyz).
-    if [[ "$net" == "mainnet" && "$PUBLIC_RPC_URL" == "https://testnet-rpc.monad.xyz" ]]; then
-      PUBLIC_RPC_URL="https://rpc.monad.xyz"
-      ok "PUBLIC_RPC_URL auto-switched to $PUBLIC_RPC_URL for mainnet"
+  if [[ -z "$net" ]]; then
+    warn "Could not detect the network via eth_chainId on $LOCAL_RPC_URL."
+    if (( NON_INTERACTIVE )); then
+      fatal "Set NETWORK=testnet or NETWORK=mainnet."
     fi
-  else
-    # Failing to detect the network must NOT silently leave the testnet label in place.
-    # This is the DEFAULT situation for a mainnet validator: check_monad deliberately allows
-    # installing without monad-rpc.service, so the chain_id probe has nothing to talk to. The
-    # result was a dashboard labelled network=testnet pointing at the testnet public RPC, with
-    # monad_sync_gap_blocks permanently meaningless — i.e. no lag monitoring at all, announced
-    # by a single warn line that scrolls past.
-    warn "Could not detect Monad network (eth_chainId against ${LOCAL_RPC_URL:-local RPC} failed)."
-    if (( ${NON_INTERACTIVE:-0} )); then
-      fatal "Refusing to guess the network in non-interactive mode. Re-run with NETWORK=testnet or NETWORK=mainnet."
-    fi
-    local ans=""
-    read -r -p "  Which network is this node on? [testnet/mainnet] " ans || true
-    case "${ans,,}" in
-      testnet|mainnet) net="${ans,,}" ;;
-      *) fatal "No network selected. Re-run with NETWORK=testnet or NETWORK=mainnet." ;;
-    esac
-    sed -i -E "s/^([[:space:]]+network:[[:space:]]+).*/\1${net}/" "$prom"
-    ok "Prometheus network label set to: $net (operator-provided)"
-    if [[ "$net" == "mainnet" && "$PUBLIC_RPC_URL" == "https://testnet-rpc.monad.xyz" ]]; then
-      PUBLIC_RPC_URL="https://rpc.monad.xyz"
-      ok "PUBLIC_RPC_URL auto-switched to $PUBLIC_RPC_URL for mainnet"
-    fi
+    read -r -p "  Which network is this node on? [testnet/mainnet] " net || true
+  fi
+  case "${net,,}" in
+    mainnet|testnet) net="${net,,}";;
+    *) fatal "Expected NETWORK=testnet or NETWORK=mainnet.";;
+  esac
+  sed -i -E "s/^([[:space:]]+network:[[:space:]]+).*/\1${net}/" "$prom"
+  ok "Prometheus network label (external + per-job): $net"
+  if [[ "$net" == "mainnet" && -z "$PUBLIC_RPC_EXPLICIT" ]]; then
+    PUBLIC_RPC_URL="https://rpc.monad.xyz"
   fi
 }
 
@@ -725,17 +708,15 @@ clone_or_update() {
     # backup, so a re-run or `--upgrade` quietly reverted an operator's work — and the comment
     # further down claiming "preserves any manual edits on re-run" was already false by then.
     # Snapshot anything that differs, and say so, before touching the tree.
-    local _dirty
-    _dirty=$(git -C "$PREFIX" status --porcelain 2>/dev/null | grep -vE '^\?\?' || true)
-    if [[ -n "$_dirty" ]]; then
-      local _bk="${PREFIX%/}-local-changes-$(date -u +%Y%m%d-%H%M%S).tar.gz"
-      warn "Local modifications found in $PREFIX — they will be REVERTED to origin/main:"
-      git -C "$PREFIX" diff --stat 2>/dev/null | sed 's/^/    /' >&2
-      if git -C "$PREFIX" diff --name-only 2>/dev/null | tar czf "$_bk" -C "$PREFIX" -T - 2>/dev/null; then
-        warn "Backup of modified files: $_bk"
-      else
-        warn "Could not create $_bk — continuing, changes will be lost"
-      fi
+    local _backup
+    _backup=$(git -C "$PREFIX" -c user.name=monad-grafana -c user.email=installer@localhost stash create "monad-grafana before upgrade") ||
+      fatal "Could not snapshot tracked changes in $PREFIX"
+    if [[ -n "$_backup" ]]; then
+      # Keep both the index and working tree, including staged files, renames and deletions.
+      # stash create leaves the current checkout intact until the backup has a durable ref.
+      git -C "$PREFIX" update-ref "refs/monad-grafana-backups/$_backup" "$_backup" ||
+        fatal "Could not preserve local changes in $PREFIX"
+      warn "Saved local tracked changes before reset. Restore with: git -C '$PREFIX' stash apply --index $_backup"
     fi
     git -C "$PREFIX" reset --hard origin/main >> "$LOG_FILE" 2>&1
   elif [[ -d "$PREFIX" && -n "$(ls -A "$PREFIX" 2>/dev/null)" ]]; then
@@ -759,11 +740,14 @@ env_upsert() {
     local cur
     cur=$(grep -E "^${key}=" "$f" | head -1 | cut -d= -f2-)
     [[ "$cur" == "$val" ]] && return 0
-    sed -i -E "s|^${key}=.*|${key}=${val//|/\\|}|" "$f"
-    ok "Updated ${key} in .env ($cur → $val)"
+    local escaped="${val//\\/\\\\}"
+    escaped="${escaped//&/\\&}"
+    escaped="${escaped//|/\\|}"
+    sed -i -E "s|^${key}=.*|${key}=$escaped|" "$f"
+    ok "Updated $key in .env"
   else
     printf '%s=%s\n' "$key" "$val" >> "$f"
-    ok "Added ${key}=${val} to .env"
+    ok "Added $key to .env"
   fi
 }
 
@@ -776,13 +760,13 @@ generate_env() {
   fi
   local pass
   pass=$(openssl rand -base64 24 | tr -d '/+=' | head -c 32)
-  cat > "$PREFIX/.env" <<EOF
+  (umask 077; cat > "$PREFIX/.env" <<EOF
 # Auto-generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
 GF_SECURITY_ADMIN_PASSWORD=$pass
 LOCAL_RPC_URL=$LOCAL_RPC_URL
 PUBLIC_RPC_URL=$PUBLIC_RPC_URL
 EOF
-  chmod 600 "$PREFIX/.env"
+  )
   ok "Generated $PREFIX/.env (mode 600)."
 }
 
@@ -1017,22 +1001,38 @@ do_install() {
 # fstype) excludes it by construction — the node's primary data device could fill up silently.
 # monad-mpt is a HOST binary and cannot run inside the exporter container, hence a textfile
 # collector fed by a systemd timer.
-install_triedb_exporter() {
+install_triedb_exporter() (
   if ! command -v monad-mpt >/dev/null 2>&1; then
     info "monad-mpt not found — skipping TrieDB exporter (monitor-only host?)"
     return 0
   fi
-  local src="$PREFIX/scripts/triedb-textfile-exporter.sh"
+  local assets="$PREFIX" here stage
   local dst=/usr/local/bin/monad-triedb-textfile-exporter
-  [[ -f "$src" ]] || { warn "$src missing — skipping TrieDB exporter"; return 0; }
   if (( DRY_RUN )); then
-    echo "  ${C_DIM}[dry-run] install $src → $dst + systemd timer${C_RESET}"
+    echo "  [dry-run] install TrieDB exporter at $dst and enable its systemd timer"
     return 0
   fi
-  install -m 0755 "$src" "$dst"
+  if [[ "$ROLE" == node && ! -f "$assets/scripts/triedb-textfile-exporter.sh" ]]; then
+    here=""
+    if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+      here=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    fi
+    if [[ -n "$here" && -f "$here/scripts/triedb-textfile-exporter.sh" ]]; then
+      assets="$here"
+    else
+      stage=$(mktemp -d)
+      trap 'rm -rf -- "$stage"' EXIT
+      git clone --quiet --depth 1 -- "$REPO_URL" "$stage/source"
+      assets="$stage/source"
+    fi
+  fi
+  for file in scripts/triedb-textfile-exporter.sh systemd/monad-triedb-exporter.{service,timer}; do
+    [[ -f "$assets/$file" ]] || fatal "Missing TrieDB exporter asset: $assets/$file"
+  done
+  install -m 0755 "$assets/scripts/triedb-textfile-exporter.sh" "$dst"
   mkdir -p /var/lib/node_exporter/textfile
-  install -m 0644 "$PREFIX/systemd/monad-triedb-exporter.service" /etc/systemd/system/
-  install -m 0644 "$PREFIX/systemd/monad-triedb-exporter.timer"   /etc/systemd/system/
+  install -m 0644 "$assets/systemd/monad-triedb-exporter.service" /etc/systemd/system/
+  install -m 0644 "$assets/systemd/monad-triedb-exporter.timer"   /etc/systemd/system/
   systemctl daemon-reload
   systemctl enable --now monad-triedb-exporter.timer >> "$LOG_FILE" 2>&1
   # Run once now so the metric exists immediately rather than at the next tick.
@@ -1042,7 +1042,7 @@ install_triedb_exporter() {
   else
     warn "TrieDB exporter installed but produced no output yet — check: systemctl status monad-triedb-exporter.service"
   fi
-}
+)
 
 do_install_all_in_one() {
   check_os
@@ -1067,6 +1067,11 @@ do_install_all_in_one() {
   check_hostmetrics
   echo
   generate_env
+  if grep -Fxq 'DEPLOY_ROLE=split-monitor' "$PREFIX/.env"; then
+    env_upsert DEPLOY_ROLE all-in-one
+    env_upsert NODE_HOST host.docker.internal
+    env_upsert NODE_EXPORTER_REPLICAS 1
+  fi
   start_stack
   setup_ufw
   install_triedb_exporter
@@ -1098,6 +1103,7 @@ do_install_monitor_side() {
   configure_prometheus_remote
   echo
   generate_env
+  persist_split_settings
   start_stack
   # No UFW step for scrape targets — we're scraping outbound, not exposing locally.
   if (( PUBLIC_ACCESS == 1 )); then
@@ -1174,27 +1180,15 @@ EOF
 # Also handle network label / hostname like configure_prometheus() does.
 configure_prometheus_remote() {
   local prom="$PREFIX/prometheus/prometheus.yml"
-  local h
-  h=$(hostname -s 2>/dev/null || hostname)
-  sed -i "s/host: monad-node/host: ${h//\//\\/}/" "$prom" || true
+  sed -i "s|host\\.docker\\.internal|$NODE_HOST|g" "$prom"
+  ok "Prometheus targets pointed at remote node: $NODE_HOST"
+  configure_prometheus
+}
 
-  # Swap localhost docker DNS name for remote node IP
-  sed -i "s|host.docker.internal|${NODE_HOST}|g" "$prom"
-  ok "Prometheus targets pointed at remote node: ${NODE_HOST}"
-  # Persist so --upgrade knows this is a split monitor even if prometheus.yml is unreadable.
-  env_upsert DEPLOY_ROLE "split-monitor"
-  env_upsert NODE_HOST   "$NODE_HOST"
-
-  # Network label
-  local net="${NETWORK:-${MONAD_NETWORK_DETECTED:-}}"
-  if [[ -n "$net" ]]; then
-    sed -i -E "s/^([[:space:]]+network:[[:space:]]+).*/\1${net}/" "$prom"
-    ok "Prometheus network label: $net"
-    if [[ "$net" == "mainnet" && "$PUBLIC_RPC_URL" == "https://testnet-rpc.monad.xyz" ]]; then
-      PUBLIC_RPC_URL="https://rpc.monad.xyz"
-      ok "PUBLIC_RPC_URL auto-switched to $PUBLIC_RPC_URL for mainnet"
-    fi
-  fi
+persist_split_settings() {
+  env_upsert DEPLOY_ROLE split-monitor
+  env_upsert NODE_HOST "$NODE_HOST"
+  env_upsert NODE_EXPORTER_REPLICAS 0
 }
 
 # Open just UFW :3000/tcp for --public — no inbound scrape rules needed here
@@ -1255,7 +1249,8 @@ require_firewall_or_optout() {
 
 prompt_monitor_ip() {
   # If we know the SSH client (admin coming from monitor), suggest it as default.
-  local suggested="${SSH_CLIENT%% *}"
+  local suggested="${SSH_CLIENT:-}"
+  suggested="${suggested%% *}"
   while true; do
     local h
     if [[ -n "$suggested" ]] && validate_host "$suggested"; then
@@ -1295,7 +1290,7 @@ EOF
   systemctl restart prometheus-node-exporter
   systemctl enable prometheus-node-exporter >> "$LOG_FILE" 2>&1
 
-  if curl -sf -m 3 http://127.0.0.1:9100/metrics | head -1 | grep -q '^# HELP'; then
+  if curl -sf -m 3 http://127.0.0.1:9100/metrics | grep '^# HELP' > /dev/null; then
     ok "node-exporter listening on 0.0.0.0:9100"
   else
     fatal "node-exporter failed to start. Check: journalctl -u prometheus-node-exporter"
@@ -1374,6 +1369,10 @@ do_upgrade() {
     _prev_node_host=$(grep -E '^NODE_HOST=' "$PREFIX/.env" 2>/dev/null | cut -d= -f2- || true)
   fi
 
+  if [[ -n "$_prev_node_host" ]]; then
+    # The checked-in template is testnet. Retain the installed network across the reset.
+    MONAD_NETWORK_DETECTED=$(awk '$1 == "network:" && ($2 == "mainnet" || $2 == "testnet") {print $2; exit}' "$_prom" 2>/dev/null || true)
+  fi
   clone_or_update
   # clone_or_update does `git reset --hard origin/main` which wipes any
   # operator-side edits to prometheus.yml (host hostname, network label).
@@ -1381,9 +1380,9 @@ do_upgrade() {
   if [[ -n "$_prev_node_host" ]]; then
     NODE_HOST="$_prev_node_host"
     info "Split deployment detected — restoring remote scrape target: $NODE_HOST"
+    LOCAL_RPC_URL="http://$NODE_HOST:8080"
     configure_prometheus_remote
-    env_upsert DEPLOY_ROLE "split-monitor"
-    env_upsert NODE_HOST   "$NODE_HOST"
+    persist_split_settings
   else
     configure_prometheus
   fi
@@ -1400,12 +1399,10 @@ do_upgrade() {
   # (e.g. the pinned subnet introduced in this repo) left every allow rule pointing at the old
   # range and silently killed scraping. setup_ufw is idempotent and now also removes rules for
   # subnets that no longer exist.
-  setup_ufw
-  # --upgrade added the textfile collector flag to node-exporter but never installed the script
-  # or the timer, so an upgraded host got a collector pointed at a directory that does not
-  # exist, no metrics, and alerts silent "by absence". install_triedb_exporter is idempotent and
-  # exits by itself when monad-mpt is absent.
-  install_triedb_exporter
+  if [[ -z "$_prev_node_host" ]]; then
+    setup_ufw
+    install_triedb_exporter
+  fi
   ok "Upgraded."
   verify || true
 }
@@ -1508,11 +1505,22 @@ do_uninstall() {
 }
 
 # ===== Main =====
-require_root
+main() {
+  require_root
+  LOG_FILE=$(mktemp /tmp/monad-grafana-install-XXXXXXXX.log)
+  case "$ACTION" in
+    install)             do_install ;;
+    upgrade)             do_upgrade ;;
+    uninstall)           do_uninstall ;;
+    enable-hostmetrics)  do_enable_hostmetrics ;;
+  esac
+}
 
-case "$ACTION" in
-  install)             do_install             ;;
-  upgrade)             do_upgrade             ;;
-  uninstall)           do_uninstall           ;;
-  enable-hostmetrics)  do_enable_hostmetrics  ;;
-esac
+if [[ -z "${BASH_SOURCE[0]:-}" && $NON_INTERACTIVE == 0 ]]; then
+  if ! { : </dev/tty; } 2>/dev/null; then
+    fatal "Interactive installs need a terminal. Use --non-interactive for unattended runs."
+  fi
+  main </dev/tty
+elif [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  main
+fi
