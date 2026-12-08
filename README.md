@@ -2,7 +2,7 @@
 
 Self-hosted Prometheus + Grafana for a [Monad](https://www.monad.xyz/) testnet/mainnet node, with a dashboard covering sync status, vote delay, consensus events, host resources, disk I/O, network, txpool, raptorcast traffic, and 20+ error categories.
 
-Built on top of the **OpenTelemetry collector that Monad already bundles** (`monad_*` metrics on `:8889`) plus a Prometheus-standard `node_exporter` for host metrics — no agents on the host beyond Docker containers.
+Prometheus scrapes the native Monad BFT and RPC endpoints. Host resource panels use node_exporter.
 
 ![Monad Node Overview Dashboard](docs/dashboard-screenshot.png)
 *(screenshot — replace with your own)*
@@ -15,12 +15,12 @@ Four Docker containers, ~160 MB RAM total, ~0.2% CPU:
 
 | Container | Port (bind) | What |
 |---|---|---|
-| **Prometheus** | `127.0.0.1:9090` | Scrapes 4 targets (otelcol, rpc-exporter, node-exporter, self). 30-day / 10 GB retention. |
+| **Prometheus** | `127.0.0.1:9090` | Scrapes five targets (BFT, RPC, RPC exporter, node_exporter and Prometheus itself). 30-day / 10 GB retention. |
 | **Grafana** | `127.0.0.1:3000` (or `0.0.0.0:3000` with `--public`) | Prometheus pre-provisioned, dashboard auto-loaded. |
 | **monad-rpc-exporter** | `127.0.0.1:9101` | Python sidecar (stdlib only) — polls JSON-RPC for block height + sync gap, reads `/proc` for service uptime, and derives the `monad_ch_*` consensus-health signals from the node's own counters. Runs as `nobody` (uid 65534). |
 | **node-exporter** | host `:9100` (UFW-restricted to bridge subnet) | Prometheus standard host metrics: CPU, memory, swap, load average, disk I/O, filesystem, network — fills the panels that `monad_*` metrics don't cover. |
 
-**Dashboard**: panels grouped into sections — Node info · Sync status · Service uptime / peers · Vote delay · System resources · Disk / filesystem · TxPool / Raptorcast · Errors / failures · VDP / MF push · TrieDB · **Consensus health**. **Datasource templated** (works with multiple Prometheus instances) and **no hardcoded device/interface names** (adapts to whatever NVMe/NIC names your host uses).
+**Dashboard**: panels grouped into sections — Node info · Sync status · Service uptime / peers · Vote delay · System resources · Disk / filesystem · TxPool / Raptorcast · Errors / failures · Native validator metrics · TrieDB · **Consensus health**. **Datasource templated** (works with multiple Prometheus instances) and **no hardcoded device/interface names** (adapts to whatever NVMe/NIC names your host uses).
 
 Container logs are rotated (json-file driver, 10 MB × 3 files per service) — won't fill the disk. Each container has explicit `mem_limit` + `cpus` constraints so they can't starve the validator.
 
@@ -29,25 +29,27 @@ Container logs are rotated (json-file driver, 10 MB × 3 files per service) — 
 ## Requirements
 
 - Linux x86_64 host running a Monad node with `monad-bft.service`, `monad-execution.service`, `monad-rpc.service`
-- An OpenTelemetry collector exposing Prometheus metrics on `:8889`. **Monad apt installs plain `otelcol`** (the Core OpenTelemetry distribution) — that's the default and works out of the box. The installer auto-detects which collector is active (`otelcol` or `otelcol-contrib`) and operates on the matching config path. Override with `OTELCOL_SVC=otelcol-contrib` if both are present.
+- Native metrics from Monad BFT on `:9143` and, when installed, Monad RPC on `:9144`.
 - Docker 20+ with `docker compose` plugin (auto-installed by `install.sh` if missing)
 - ~1 GB free disk for Prometheus data (30-day retention)
-- `sudo` for initial `ufw` rules and (if you opt in) `otelcol` config edit
+- `sudo` for initial firewall and service setup
 - Optional: a domain/Cloudflare account if you want TLS-protected public access
 
-### Heads-up on host metrics — `node_exporter` vs `hostmetrics` overlay
+### Native metrics and host resources
 
-`docs.monad.xyz` mandates the **plain `otelcol`** distribution for VDP push. Whether that build carries the `hostmetrics` receiver depends on the version — plain `otelcol` 0.139.0 **does** (verified with `otelcol components`, and it is what feeds `system_*` on our own node). Older or trimmed builds may not, so the installer asks the binary rather than guessing from the distribution name. This section previously stated flatly that plain otelcol lacks the receiver, which steered operators away from something they had.
+The BFT and RPC processes expose their own Prometheus endpoints under `/metrics`.
+Host CPU, memory, swap, filesystems and network counters come from node_exporter on
+`:9100`. For a node intentionally running without an RPC process, set
+`MONITOR_RPC_METRICS=0` at install or upgrade. For a split installation, pass the
+same setting on both hosts. The installer preserves the monitor setting on upgrade.
 
-To fill the host panels (CPU/RAM/disk/network) without breaking VDP push, this stack ships **`node_exporter`** as a 4th container (Prometheus-standard, no otelcol config edit). It runs in `network_mode: host` + `pid: host` so it sees real NICs and the real `/proc`, not container namespaces.
-
-If your collector reports the `hostmetrics` receiver, the installer also offers a one-time `hostmetrics` overlay (with backup + auto-restore on restart failure). Where the receiver is genuinely absent it auto-detects that and **skips the prompt** — no risk of breaking your collector. See [`docs/ENABLE_HOSTMETRICS.md`](docs/ENABLE_HOSTMETRICS.md) for the manual procedure.
-
-### Heads-up on VDP OTel push (May 2026 onward)
-
-If you've enabled the MF VDP push (see [BeeHive monad-tools `docs/vdp-otel-push.md`](https://github.com/BeeHiveTeam/monad-tools/blob/main/docs/vdp-otel-push.md)), your OTel collector pushes `monad_*` metrics to `otel-external.monadinfra.com:443`. This stack continues to work alongside: VDP push is a **second exporter** in the same pipeline, the local Prometheus exporter on `:8889` stays available for Grafana to scrape.
-
-If you run a custom `otelcol-contrib` with `journald → Loki` plus VDP push (the recommended split-pipelines pattern), this stack also works — it just scrapes `:8889` regardless of how many other exporters are attached.
+The optional public validator identity on the BFT target is read from the local
+`/home/monad/pubkey-secp-bls` file, or set with `VALIDATOR_SECP` for a remote
+node. Restrict scrape access to the monitoring source. When migrating an existing
+installation, check each consumer and its longest polling interval before retiring
+the old collector and its firewall permissions.
+See [MF-18](https://github.com/monad-crypto/mf-nodeops-comms/blob/main/announcements/mf-18/announcement.txt)
+and the [host metrics checklist](docs/ENABLE_HOSTMETRICS.md).
 
 ### Heads-up on NTP
 
@@ -90,8 +92,8 @@ curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/inst
 Choose `[2] Split` → `[2] Monad node`. Enter the monitor server's IP when asked.
 The installer:
 - installs `prometheus-node-exporter` (systemd, binds `0.0.0.0:9100`)
-- opens UFW from monitor-IP → `:8889` (otelcol), `:9100` (node-exporter), `:8080` (RPC)
-- self-tests all three endpoints
+- opens UFW from monitor-IP → `:9143` (BFT), `:9144` (RPC metrics), `:9100` (node-exporter), `:8080` (RPC)
+- self-tests the configured endpoints
 - prints "ready"
 
 **Step 2: on the monitoring server.**
@@ -102,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/BeeHiveTeam/monad-grafana/main/inst
 
 Choose `[2] Split` → `[1] Monitoring server`. Enter the Monad node's IP when asked.
 The installer:
-- probes node:8889/9100/8080 to confirm reachability and detect testnet/mainnet
+- probes node ports 9143/9144/9100/8080 to confirm reachability and detect testnet/mainnet
 - if step 1 hasn't been done yet, prints the exact command to run on the node and **polls every 10s for 5 minutes** until ports come up — then auto-continues
 - writes `prometheus.yml` with the remote node IP as scrape target
 - brings up Prometheus + Grafana
@@ -139,20 +141,18 @@ This binds Grafana on `0.0.0.0:3000` and opens UFW `:3000/tcp`. The installer pr
 ### What the installer does end-to-end
 
 1. **Pre-flight**: OS, free disk, available RAM, Docker ≥20.10, free ports `9090`/`3000`/`9101`
-2. **Verifies Monad is running** — `monad-bft.service` + `:8889` (otelcol). RPC `:8080` is checked but non-fatal (validator-only setups may not expose it).
+2. **Verifies Monad is running** — `monad-bft.service` + `:9143` (BFT), `:9144` (RPC metrics). RPC `:8080` is checked but non-fatal (validator-only setups may not expose it).
 3. **Installs Docker** if missing (via official `get.docker.com`, with confirmation)
 4. **Detects existing `/opt/monitoring/`** stack and offers to stop it (container-name conflicts)
 5. **Clones repo** to `/opt/monad-grafana`
 6. **`configure_prometheus`**: sets `external_labels: host: $(hostname -s)` automatically
 7. **`check_chrony`**: warns if you're on `systemd-timesyncd` and offers to install chrony
-8. **`check_hostmetrics`**:
-   - On `otelcol-contrib`: detects whether `hostmetrics` is enabled and offers to apply the overlay (with backup + auto-restore on restart failure)
-   - On plain `otelcol`: skips the prompt with an INFO that host panels will be filled by `node_exporter` (already part of the stack) — no risk to your collector
+8. **Host metrics** come from the node_exporter service.
 9. **`generate_env`**: generates Grafana admin password, writes `.env` (mode `0600` root-only)
 10. **`apply_grafana_bind`**: sets `GRAFANA_BIND=127.0.0.1` (default) or `0.0.0.0` (if `--public`)
 11. **`docker compose up -d`** — brings up all four containers
-12. **`setup_ufw`** — auto-detects the Docker bridge subnet and adds allow rules: `:8889` (otelcol), `:8080` (Monad RPC), `:9100` (node-exporter). With `--public`, also opens `:3000/tcp` for anywhere.
-13. **`verify`** — reloads Prometheus, waits 20s for first scrape, confirms all 4 targets UP
+12. **`setup_ufw`** — auto-detects the Docker bridge subnet and adds allow rules: `:9143` (BFT), `:9144` (RPC metrics), `:8080` (Monad RPC), `:9100` (node-exporter). With `--public`, also opens `:3000/tcp` for anywhere.
+13. **`verify`** — reloads Prometheus, waits 20s for first scrape, confirms all configured targets UP
 14. **`print_access`** — prints the right access pattern (SSH-tunnel command + URL + admin password, or direct URL with `--public`)
 
 ### Manual install (review the script first)
@@ -175,12 +175,11 @@ sudo ./install.sh --prefix=/srv/monitoring          # custom path
 sudo ./install.sh --local-rpc=http://1.2.3.4:8080   # remote Monad RPC
 sudo ./install.sh --public-rpc=https://...          # alternate public RPC for sync-gap calc
 sudo ./install.sh --upgrade                         # git pull + docker pull + recreate
-sudo ./install.sh --enable-hostmetrics              # apply hostmetrics overlay separately
-                                                    # (refuses cleanly on plain otelcol)
+sudo ./install.sh --enable-hostmetrics              # check node_exporter samples
 sudo ./install.sh --uninstall                       # stop, remove, optionally clean UFW
 ```
 
-Environment variables override flags: `PREFIX`, `LOCAL_RPC_URL`, `PUBLIC_RPC_URL`, `PUBLIC_ACCESS`, `NON_INTERACTIVE`, `OTELCOL_SVC`.
+Environment variables override flags: `PREFIX`, `LOCAL_RPC_URL`, `PUBLIC_RPC_URL`, `PUBLIC_ACCESS`, `NON_INTERACTIVE`, `MONITOR_RPC_METRICS`, `VALIDATOR_SECP`.
 
 ---
 
@@ -195,7 +194,8 @@ After install, run anytime:
 # ✓ container.monad-rpc-exporter: running
 # ✓ container.node-exporter: running
 # ✓ prometheus.ready
-# ✓ target.monad-otelcol
+# ✓ target.monad-bft
+# ✓ target.monad-rpc
 # ✓ target.monad-rpc-exporter
 # ✓ target.node-exporter
 # ✓ target.prometheus
@@ -222,7 +222,7 @@ monad-grafana/
 ├── docker-compose.yml                     # 4 services: prometheus, grafana, rpc-exporter, node-exporter
 ├── .env.example                           # template for Grafana admin password
 ├── prometheus/
-│   └── prometheus.yml                     # scrape config (otelcol :8889 + rpc-exporter :9101 + node-exporter :9100)
+│   └── prometheus.yml                     # scrape config (native BFT :9143 + native RPC :9144 + rpc-exporter :9101 + node-exporter :9100)
 ├── grafana/
 │   ├── provisioning/
 │   │   ├── datasources/prometheus.yaml    # auto-load Prometheus as default datasource
@@ -236,7 +236,6 @@ monad-grafana/
 │   └── fixtures/                          # captured node metrics: validator, full-node, mainnet, degraded
 ├── scripts/
 │   ├── healthcheck.sh                     # post-install verification (cron-friendly)
-│   └── apply_hostmetrics_overlay.py       # adds hostmetrics receiver to otelcol-contrib config
 └── docs/
     ├── ENABLE_HOSTMETRICS.md              # manual procedure (review-then-apply)
     └── CONSENSUS_SIGNALS.md               # formulas, units and the three-state contract
@@ -298,6 +297,13 @@ If the endpoint is unreachable the exporter keeps serving everything else and si
 publishes no `monad_ch_*` series — a signal that cannot be measured is never emitted as
 a zero. The first scrape after a restart also publishes nothing, because a rate needs
 two points and one point is not a window.
+
+### Secondary RaptorCast history
+
+The current group-size series counts peers in a group published by this node. The dashboard
+also retains the historical number of client groups when that series exists. Native builds
+can omit client group, invite and confirmation counters. The panel keeps missing periods
+empty and labels publisher and client measurements separately.
 
 ### Hostname / network labels
 
@@ -378,14 +384,8 @@ sudo ufw status | grep 9100                                    # should ALLOW fr
 
 If the listen address is wrong: `cd /opt/monad-grafana && sudo docker compose up -d --force-recreate node-exporter`. If UFW rule is missing: re-run `sudo /opt/monad-grafana/install.sh --upgrade`.
 
-**`monad-otelcol` target shows DOWN with `context deadline exceeded`.**
-The Docker bridge subnet isn't allowed through UFW to reach `:8889` on the host. Confirm subnet:
-
-```bash
-docker network inspect monad-grafana_monitoring --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
-# e.g. 172.18.0.0/16
-sudo ufw allow from 172.18.0.0/16 to any port 8889 proto tcp
-```
+**A native target times out.**
+Check that the relevant process serves `/metrics` locally, then test from the monitoring network. Check the source and order of the firewall rules for `:9143` and `:9144`.
 
 **`monad-rpc-exporter` shows `monad_local_block_number 0`.**
 The exporter can't reach Monad RPC. Check:
@@ -405,13 +405,10 @@ docker exec monad-rpc-exporter cat /proc/1/comm
 # should print 'systemd' (host PID 1), not 'python3' (container PID 1)
 ```
 
-**`hostmetrics` overlay failed and otelcol won't start.**
-The installer's `apply_hostmetrics()` auto-restores the most recent `.bak.<ts>` file when otelcol fails to restart (since commit `1dcbdea`). If you're running an older version of this stack and got stuck: `sudo cp /etc/otelcol/config.yaml.bak.* /etc/otelcol/config.yaml && sudo systemctl reset-failed otelcol && sudo systemctl start otelcol`.
-
 **Dashboard panels are empty.**
 - Wait 30 sec after first start (Prometheus needs 1–2 scrape cycles).
-- Open Prometheus directly: <http://localhost:9090/targets> — confirm all 4 jobs are UP.
-- Try a query in <http://localhost:9090/graph>: `node_load1` for host metrics, `monad_bft_raptorcast_secondary_client_num_current_groups` for monad. If both return data, the dashboard's Prometheus datasource may be misconfigured.
+- Open Prometheus directly: <http://localhost:9090/targets> — confirm all configured jobs are UP.
+- Try a query in <http://localhost:9090/graph>: `node_load1` for host metrics, `monad_wireauth_udp_state_transport_sessions` for Monad. If both return data, the dashboard's Prometheus datasource may be misconfigured.
 
 **Disk fills up faster than expected.**
 30-day retention with default scrape interval = ~1–2 GB. If higher, check `--storage.tsdb.retention.size=10GB` cap in `docker-compose.yml`.
@@ -452,7 +449,7 @@ curl -X POST http://127.0.0.1:9090/-/reload
 - **Default (no `--public`)**: all ports bind to `127.0.0.1` only — nothing exposed to the internet. Access requires SSH tunnel.
 - **`--public` mode**: Grafana `:3000` is bound on `0.0.0.0` and `:3000/tcp` is opened in UFW for anywhere. Grafana's `admin` login + 32-char generated password is the **only** auth layer. Plain HTTP — no TLS. Suitable for short review windows; for permanent public access put a TLS-terminating reverse proxy in front (see [Public access](#public-access-tls--auth)).
 - **Grafana password** lives in `.env` (mode `0600`, root-only). Rotate with `sed -i s/.../.../ /opt/monad-grafana/.env && docker compose up -d`.
-- **UFW rules** added by the installer scope access to the Docker bridge subnet only: `:8889` (otelcol), `:8080` (Monad RPC), `:9100` (node-exporter). Outside hosts cannot reach them.
+- **UFW rules** added by the installer scope access to the Docker bridge subnet only: `:9143` (BFT), `:9144` (RPC metrics), `:8080` (Monad RPC), `:9100` (node-exporter). Outside hosts cannot reach them.
 - **RPC exporter** runs as `nobody` (uid 65534) with read-only filesystem mount and `pid: host` for `/proc` access. Reading `/proc/<pid>/comm` and `/proc/<pid>/stat` is world-readable so root isn't needed — drops the risk of accidentally reading the validator's `/proc/<bft-pid>/environ` if BLS keys leak there.
 - **node-exporter** runs in `network_mode: host` + `pid: host` so it sees real NICs and `/proc`. Listens on `0.0.0.0:9100` (mandatory — `127.0.0.1` only would be unreachable from Prometheus via bridge-gateway), but UFW restricts `:9100` to the bridge subnet only, keeping it unreachable from the public internet.
 - **Container logs** are bounded by `json-file` driver with `max-size: 10m`, `max-file: 3` per service — won't fill the disk.
@@ -483,7 +480,7 @@ Prometheus (правила алертов) → /api/v1/alerts → monad-tg-bot �
 
 Дублей нет: то, что бот проверяет напрямую (сервисы, локальный RPC, застой блока, диск),
 внесено в его `PROM_SKIP_ALERTS`; из Prometheus берётся то, чего бот сам не видит —
-peer-сессии, otelcol, upstream-валидаторы, raptorcast, заполнение TrieDB.
+peer-сессии, нативные эндпоинты BFT и RPC, upstream-валидаторы, raptorcast, заполнение TrieDB.
 
 **Без бота правила никуда не уходят.** Они будут гореть внутри Prometheus, и стек будет
 выглядеть настроенным, не будучи им. `install.sh` (`verify`) и `scripts/healthcheck.sh`
