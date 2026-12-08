@@ -58,14 +58,14 @@ LOG_FILE="$work/install.log"
 
 # A clean split installation must persist settings before the first Compose invocation.
 for hook in check_os check_disk check_ram check_docker check_existing_stack check_ports \
-            verify print_access check_chrony check_hostmetrics; do
+            verify print_access check_chrony; do
   eval "$hook() { :; }"
 done
 prompt_node_host() { NODE_HOST=remote.example; }
 wait_for_node_side() { MONAD_NETWORK_DETECTED=mainnet; }
 clone_or_update() {
   mkdir -p "$PREFIX/prometheus"
-  cp "$repo/prometheus/prometheus.yml" "$PREFIX/prometheus/"
+  cp "$repo/prometheus/"{prometheus,alerts}.yml "$PREFIX/prometheus/"
 }
 start_stack() {
   grep -Fxq 'DEPLOY_ROLE=split-monitor' "$PREFIX/.env"
@@ -76,10 +76,13 @@ start_stack() {
 }
 do_install_monitor_side
 prom="$PREFIX/prometheus/prometheus.yml"
-grep -q 'remote.example:8889' "$prom"
+grep -q 'remote.example:9143' "$prom"
+grep -q 'remote.example:9144' "$prom"
 ! grep -q 'network: testnet' "$prom" || exit 1
 
 # An older split install can lack DEPLOY_ROLE. Simulate the template reset and a new shell.
+# Older split checkouts used a single collector. Upgrade must recover the remote host.
+sed -i 's/remote.example:9143/remote.example:8889/; /remote.example:9144/d' "$prom"
 mkdir "$PREFIX/.git"
 sed -i '/^DEPLOY_ROLE=/d; /^NODE_HOST=/d; /^NODE_EXPORTER_REPLICAS=/d' "$PREFIX/.env"
 MONAD_NETWORK_DETECTED=""
@@ -98,3 +101,35 @@ grep -q 'remote.example:9100' "$prom"
 endpoint='https://example.invalid/rpc?node=1&tag=2'
 env_upsert PUBLIC_RPC_URL "$endpoint"
 grep -Fxq "PUBLIC_RPC_URL=$endpoint" "$PREFIX/.env"
+
+# An operator can omit a deliberately absent RPC process without masking a missing BFT target.
+clone_or_update
+MONITOR_RPC_METRICS=0 NETWORK=mainnet
+VALIDATOR_SECP=$(printf '02%064x' 1)
+configure_prometheus_remote
+! grep -q 'job_name: monad-rpc$' "$prom" || exit 1
+grep -q 'remote.example:9143' "$prom"
+grep -Fq "secp_key: '$VALIDATOR_SECP'" "$prom"
+! grep -Fq 'or absent(up{job="monad-rpc"})' "$PREFIX/prometheus/alerts.yml" || exit 1
+grep -Fq 'or absent(up{job="monad-bft"})' "$PREFIX/prometheus/alerts.yml"
+
+# A successful HTTP response with a missing job or zero targets must fail verification.
+(
+  source "$repo/install.sh"
+  MONITOR_RPC_METRICS=1
+  sleep() { :; }
+  systemctl() { return 1; }
+  curl() {
+    case "${!#}" in
+      */targets) printf '%s' "$payload" ;;
+      */rules) echo '{"data":{"groups":[]}}' ;;
+      */alertmanagers) echo '{"data":{"activeAlertmanagers":[{}]}}' ;;
+    esac
+  }
+  payload='{"status":"success","data":{"activeTargets":[]}}'
+  if verify; then exit 1; fi
+  payload=$(python3 -c 'import json; print(json.dumps({"status":"success","data":{"activeTargets":[{"labels":{"job":j},"health":"up"} for j in ("prometheus","monad-bft","node-exporter","monad-rpc-exporter")]}}))')
+  if verify; then exit 1; fi
+  MONITOR_RPC_METRICS=0
+  verify
+)

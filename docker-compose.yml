@@ -64,9 +64,7 @@ services:
         max-file: "3"
 
   # node_exporter — Prometheus standard for host-level metrics.
-  # Required because docs.monad.xyz mandates the Core `otelcol` distribution
-  # (no hostmetrics receiver). Runs with network_mode: host + pid: host so
-  # /proc reads see the real host kernel, not the container namespace.
+  # Host networking and the host PID namespace expose real host counters.
   node-exporter:
     deploy:
       replicas: ${NODE_EXPORTER_REPLICAS:-1}

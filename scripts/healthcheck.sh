@@ -162,16 +162,16 @@ else
   check "grafana.health" "fail" "API unreachable"
 fi
 
-# 7. Hostmetrics enabled in otelcol (System Resources panels need this)
-if hm=$(curl -fsS -m 3 "$PROM/api/v1/query?query=system_cpu_load_average_1m" 2>/dev/null \
+# 7. Host load reported by node_exporter
+if hm=$(curl -fsS -m 3 "$PROM/api/v1/query?query=node_load1" 2>/dev/null \
         | python3 -c "import json,sys;d=json.load(sys.stdin);r=d.get('data',{}).get('result',[]);print(1 if r else 0)" 2>/dev/null); then
   if [[ "$hm" == "1" ]]; then
-    check "otelcol.hostmetrics" "ok" "system_* metrics flowing"
+    check "node-exporter.hostmetrics" "ok" "node_load1 present"
   else
-    check "otelcol.hostmetrics" "warn" "not enabled — run install.sh --enable-hostmetrics"
+    check "node-exporter.hostmetrics" "warn" "node_load1 absent — check the node-exporter target"
   fi
 else
-  check "otelcol.hostmetrics" "warn" "query failed (Prometheus unreachable?)"
+  check "node-exporter.hostmetrics" "warn" "query failed (Prometheus unreachable?)"
 fi
 
 # 8. NTP / clock sync (vote_delay accuracy depends on this)

@@ -1,0 +1,35 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="monad-bft"}'
+        values: '1 1 1 1 1 1'
+      - series: 'up{job="monad-rpc"}'
+        values: '1 0 0 0 0 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: MonadNativeMetricsDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: MonadNativeMetricsDown
+        exp_alerts:
+          - exp_labels: {job: monad-rpc, service: monad-rpc, severity: critical}
+            exp_annotations:
+              summary: Monad monad-rpc metrics unavailable
+              description: Prometheus has no healthy scrape for monad-rpc for 3 minutes.
+      - eval_time: 5m
+        alertname: MonadNativeMetricsDown
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'up{job="monad-rpc"}'
+        values: '1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: MonadNativeMetricsDown
+        exp_alerts:
+          - exp_labels: {job: monad-bft, service: monad-bft, severity: critical}
+            exp_annotations:
+              summary: Monad monad-bft metrics unavailable
+              description: Prometheus has no healthy scrape for monad-bft for 3 minutes.

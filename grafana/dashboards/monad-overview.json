@@ -154,17 +154,17 @@
           "instant": true
         }
       ],
-      "description": "Network as reported by the NODE itself (exported_network, from the node's own OTel resource attributes). Previously this read the `network` label, which Prometheus attaches from prometheus.yml \u2014 so the panel echoed the installer's configuration back rather than checking it, and would have confirmed a mislabelled config as correct."
+      "description": "Network reported by the native BFT endpoint. Prometheus exposes it as exported_network when the scrape configuration also sets network."
     },
     {
       "id": 77,
       "type": "stat",
-      "title": "VDP status",
+      "title": "BFT metrics",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Checks that monad metrics carry the secp_key label (set by MF push setup) and the OTel collector is reachable. Red = VDP push not configured or collector down.",
+      "description": "Shows whether the local Prometheus can scrape the native BFT endpoint.",
       "gridPos": {
         "h": 3,
         "w": 6,
@@ -179,12 +179,12 @@
               "type": "value",
               "options": {
                 "0": {
-                  "text": "\u26a0 NOT COMPLIANT",
+                  "text": "DOWN",
                   "color": "red",
                   "index": 0
                 },
                 "1": {
-                  "text": "\u2713 COMPLIANT",
+                  "text": "UP",
                   "color": "green",
                   "index": 1
                 }
@@ -220,7 +220,7 @@
       },
       "targets": [
         {
-          "expr": "(count(monad_node_info{secp_key!=\"\"}) > bool 0) * (max(up{job=\"monad-otelcol\"}) > bool 0)",
+          "expr": "max(up{job=\"monad-bft\"}) or vector(0)",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
@@ -807,18 +807,41 @@
       "id": 17,
       "targets": [
         {
+          "expr": "monad_bft_raptorcast_secondary_publisher_current_group_size",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "A",
+          "legendFormat": "Peers in published group"
+        },
+        {
           "expr": "monad_bft_raptorcast_secondary_client_num_current_groups",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
-          }
+          },
+          "refId": "B",
+          "legendFormat": "Joined groups"
         }
       ],
-      "title": "Raptorcast groups",
+      "title": "Secondary RaptorCast",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
+      },
+      "description": "Peers in the secondary group published by this node. The former client group count remains available for periods when the client reports it.",
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
       }
     },
     {
@@ -2462,7 +2485,7 @@
     {
       "id": 69,
       "type": "row",
-      "title": "VDP / MF push",
+      "title": "Native validator metrics",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -2475,8 +2498,8 @@
     {
       "id": 70,
       "type": "stat",
-      "title": "VDP-tagged metrics",
-      "description": "Number of monad_* metric series carrying secp_key label. Non-zero = VDP push is configured. See docs/vdp-otel-push.md",
+      "title": "BFT samples per scrape",
+      "description": "Samples collected by Prometheus from the native BFT endpoint.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -2489,7 +2512,7 @@
       },
       "targets": [
         {
-          "expr": "count({secp_key!=\"\"})",
+          "expr": "scrape_samples_scraped{job=\"monad-bft\"}",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
@@ -2538,7 +2561,7 @@
       "id": 71,
       "type": "stat",
       "title": "Validator secp_key",
-      "description": "Public secp identifier MF uses to tag metrics from this validator. Empty = VDP not configured.",
+      "description": "Optional public consensus key supplied as BFT target metadata. The panel is empty when the key is unconfigured.",
       "gridPos": {
         "h": 4,
         "w": 18,
@@ -2551,7 +2574,7 @@
       },
       "targets": [
         {
-          "expr": "group by (secp_key) ({secp_key!=\"\"})",
+          "expr": "group by (secp_key) (monad_node_info{job=\"monad-bft\",secp_key!=\"\"})",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
@@ -2878,7 +2901,8 @@
         "w": 24,
         "h": 1
       },
-      "panels": []
+      "panels": [],
+      "id": 83
     },
     {
       "type": "stat",
@@ -2926,7 +2950,8 @@
         "colorMode": "background",
         "graphMode": "area",
         "textMode": "auto"
-      }
+      },
+      "id": 84
     },
     {
       "type": "stat",
@@ -2974,7 +2999,8 @@
         "colorMode": "background",
         "graphMode": "area",
         "textMode": "auto"
-      }
+      },
+      "id": 85
     },
     {
       "type": "stat",
@@ -3022,7 +3048,8 @@
         "colorMode": "background",
         "graphMode": "area",
         "textMode": "auto"
-      }
+      },
+      "id": 86
     },
     {
       "type": "stat",
@@ -3070,7 +3097,8 @@
         "colorMode": "background",
         "graphMode": "area",
         "textMode": "auto"
-      }
+      },
+      "id": 87
     },
     {
       "type": "timeseries",
@@ -3120,7 +3148,8 @@
             "max"
           ]
         }
-      }
+      },
+      "id": 88
     },
     {
       "type": "timeseries",
@@ -3168,7 +3197,8 @@
           "displayMode": "table",
           "placement": "bottom"
         }
-      }
+      },
+      "id": 89
     }
   ],
   "refresh": "15s",

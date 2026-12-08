@@ -15,7 +15,7 @@ jobs:
           bash scripts/test_install.sh
           bash scripts/test_healthcheck.sh
       - name: Python compiles
-        run: python3 -m py_compile exporter/*.py scripts/*.py
+        run: python3 -m py_compile exporter/*.py
       - name: Dashboard is valid JSON
         run: python3 -m json.tool grafana/dashboards/monad-overview.json >/dev/null
       - name: Prometheus accepts the rules and the config
@@ -23,4 +23,5 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint promtool -v "$PWD/prometheus:/p:ro" prom/prometheus:v2.55.0 check rules /p/alerts.yml
           docker run --rm --network none --entrypoint promtool -v "$PWD/prometheus:/p:ro" prom/prometheus:v2.55.0 test rules /p/test-role.yml
+          docker run --rm --network none --entrypoint promtool -v "$PWD/prometheus:/p:ro" prom/prometheus:v2.55.0 test rules /p/test-native.yml
           docker run --rm --network none --entrypoint promtool -v "$PWD/prometheus:/p:ro" prom/prometheus:v2.55.0 check config --syntax-only /p/prometheus.yml

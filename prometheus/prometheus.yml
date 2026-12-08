@@ -21,15 +21,21 @@ scrape_configs:
           # whenever it changes (auto-detected from chain_id, or NETWORK env override).
           network: testnet
 
-  # Monad's bundled OTel collector exposes Prometheus-format metrics on :8889.
-  # Make sure UFW allows the docker-bridge subnet to reach this port.
-  - job_name: monad-otelcol
-    metrics_path: /metrics
+  # MF-18: scrape the node processes directly. The BFT target's public key is operator metadata.
+  - job_name: monad-bft
     static_configs:
-      - targets: ['host.docker.internal:8889']
+      - targets: ['host.docker.internal:9143']
         labels:
-          source: otelcol
           network: testnet
+          source: bft
+          # secp_key: public-identity
+
+  - job_name: monad-rpc
+    static_configs:
+      - targets: ['host.docker.internal:9144']
+        labels:
+          network: testnet
+          source: rpc
 
   # Sidecar that polls JSON-RPC for block height + reads /proc for service uptime.
   - job_name: monad-rpc-exporter
@@ -41,7 +47,7 @@ scrape_configs:
           network: testnet
 
   # node_exporter — host-level metrics (CPU/RAM/disk/network/filesystems).
-  # The node-exporter container runs network_mode: host bound to 127.0.0.1:9100.
+  # The node-exporter runs on the host network and is restricted to the monitoring source by the firewall.
   # Reach it from inside the monitoring bridge network via the host-gateway alias.
   - job_name: node-exporter
     metrics_path: /metrics

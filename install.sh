@@ -41,11 +41,8 @@ MONAD_NETWORK_DETECTED=""
 POLL_TIMEOUT_SEC="${POLL_TIMEOUT_SEC:-300}"   # 5 minutes
 POLL_INTERVAL_SEC="${POLL_INTERVAL_SEC:-10}"
 
-# Detected at runtime by detect_otelcol() — populated before any otelcol op.
-# Override via env: OTELCOL_SVC=otelcol-contrib (or otelcol). The matching config
-# path is derived; override OTELCOL_CONFIG only if you've moved the file.
-OTELCOL_SVC="${OTELCOL_SVC:-}"
-OTELCOL_CONFIG="${OTELCOL_CONFIG:-}"
+MONITOR_RPC_METRICS="${MONITOR_RPC_METRICS:-}"
+VALIDATOR_SECP="${VALIDATOR_SECP:-}"
 
 # ===== Colors (only if TTY) =====
 if [[ -t 1 ]]; then
@@ -71,10 +68,7 @@ Actions (mutually exclusive):
   (default)               Install (interactive)
   --upgrade               git pull + docker compose pull + up
   --uninstall             Stop, remove, optionally clean UFW
-  --enable-hostmetrics    Apply hostmetrics overlay to the active otelcol config
-                          (auto-detects otelcol vs otelcol-contrib;
-                           pin via OTELCOL_SVC=... if both are present)
-                          (enables CPU/memory/disk/network panels; needs otelcol restart)
+  --enable-hostmetrics    Check host metrics from the installed node_exporter
 
 Options:
   --prefix=PATH         Install dir (default: /opt/monad-grafana)
@@ -268,7 +262,7 @@ probe_remote_network() {
   esac
 }
 
-# Test 3 endpoints on the node-side host. Returns 0 if all reachable, 1 otherwise.
+# Test the configured endpoints on the node-side host. Returns 0 if all reachable, 1 otherwise.
 # IMPORTANT: this sets globals (MONAD_NETWORK_DETECTED, REACHABILITY_ERRORS) and
 # must therefore be called DIRECTLY — never inside $(...) command substitution,
 # which would run it in a subshell and discard those assignments.
@@ -283,7 +277,10 @@ test_remote_node_reachability() {
   else
     errs+=( ":8080 RPC unreachable (or wrong chain_id)" )
   fi
-  probe_http "http://$host:8889/metrics" || errs+=( ":8889 otelcol metrics unreachable" )
+  probe_http "http://$host:9143/metrics" || errs+=( ":9143 native BFT metrics unreachable" )
+  if [[ "${MONITOR_RPC_METRICS:-1}" != 0 ]]; then
+    probe_http "http://$host:9144/metrics" || errs+=( ":9144 native RPC metrics unreachable" )
+  fi
   probe_http "http://$host:9100/metrics" || errs+=( ":9100 node-exporter unreachable" )
   if [[ ${#errs[@]} -eq 0 ]]; then REACHABILITY_ERRORS=""; return 0; fi
   REACHABILITY_ERRORS=$(printf '%s\n' "${errs[@]}")
@@ -298,53 +295,6 @@ detect_my_ip() {
   if [[ -n "$ip" ]]; then echo "$ip"; return; fi
   # Fallback to hostname -I first token
   hostname -I 2>/dev/null | awk '{print $1}'
-}
-
-# Identify which OTel collector service is the active one on this host.
-# Monad's apt package installs plain `otelcol` (and ships /etc/otelcol/config.yaml).
-# Operators sometimes install `otelcol-contrib` for richer receivers (e.g. journald
-# for logs-to-Loki); when active, contrib reads /etc/otelcol-contrib/config.yaml.
-#
-# We prefer the *active* service so operations apply where they take effect.
-# Tie-breaker if both somehow active: prefer otelcol-contrib (richer, more likely
-# what the operator actually intended).
-#
-# Sets OTELCOL_SVC and OTELCOL_CONFIG. Honours overrides set in env.
-detect_otelcol() {
-  if [[ -n "$OTELCOL_SVC" && -n "$OTELCOL_CONFIG" ]]; then
-    info "OTel collector pinned via env: $OTELCOL_SVC ($OTELCOL_CONFIG)"
-    return 0
-  fi
-
-  local active=()
-  for svc in otelcol-contrib otelcol; do
-    if systemctl is-active --quiet "$svc" 2>/dev/null; then
-      active+=("$svc")
-    fi
-  done
-
-  if (( ${#active[@]} == 0 )); then
-    err "No OTel collector service active. The Monad apt package ships 'otelcol' — enable it:"
-    err "  sudo systemctl enable --now otelcol"
-    err "Or install 'otelcol-contrib' for journald log-pipeline support."
-    return 1
-  fi
-
-  OTELCOL_SVC="${active[0]}"
-  case "$OTELCOL_SVC" in
-    otelcol)         OTELCOL_CONFIG="/etc/otelcol/config.yaml" ;;
-    otelcol-contrib) OTELCOL_CONFIG="/etc/otelcol-contrib/config.yaml" ;;
-  esac
-
-  if (( ${#active[@]} > 1 )); then
-    warn "Both otelcol and otelcol-contrib are active — using $OTELCOL_SVC (pin with OTELCOL_SVC=... to override)"
-  fi
-
-  if [[ ! -f "$OTELCOL_CONFIG" ]]; then
-    err "$OTELCOL_SVC.service active but config $OTELCOL_CONFIG missing — package may be broken"
-    return 1
-  fi
-  ok "OTel collector: $OTELCOL_SVC ($OTELCOL_CONFIG)"
 }
 
 # ===== Pre-flight checks =====
@@ -402,11 +352,12 @@ check_monad() {
     || fatal "monad-bft.service not active. This installer is for Monad node operators only."
   ok "monad-bft.service active."
 
-  detect_otelcol || fatal "OTel collector not detected. See messages above."
-
-  ss -tln 2>/dev/null | grep -qE ":8889\b" \
-    || fatal ":8889 not listening — $OTELCOL_SVC must expose Prometheus metrics on this port (check $OTELCOL_CONFIG)."
-  ok "OTel metrics endpoint :8889 listening."
+  probe_http "http://127.0.0.1:9143/metrics" || fatal "Native BFT metrics on :9143 are unavailable."
+  if systemctl is-active --quiet monad-rpc; then
+    probe_http "http://127.0.0.1:9144/metrics" || warn "monad-rpc is active but native RPC metrics on :9144 are unavailable."
+  elif ! systemctl cat monad-rpc.service >/dev/null 2>&1; then
+    MONITOR_RPC_METRICS="${MONITOR_RPC_METRICS:-0}"
+  fi
 
   # RPC reachability is best-effort — validator-only setups may not run monad-rpc.service.
   if ! curl -fsS -m 3 -X POST http://127.0.0.1:8080 \
@@ -514,129 +465,6 @@ check_chrony() {
   fi
 }
 
-check_hostmetrics() {
-  # Check whether otelcol exposes system_* metrics on :8889
-  local sample
-  sample=$(curl -fsS -m 3 http://127.0.0.1:8889/metrics 2>/dev/null | grep -c '^system_cpu_' || true)
-  if [[ "${sample:-0}" -gt 0 ]]; then
-    ok "hostmetrics receiver active (system_cpu_* metrics present)."
-    return
-  fi
-
-  # Pre-flight: if the active otelcol binary doesn't even SHIP the
-  # hostmetrics receiver (plain `otelcol` Core distribution, which is
-  # what docs.monad.xyz requires for VDP push), don't prompt at all —
-  # there's nothing the operator can answer yes to.
-  if command -v "$OTELCOL_SVC" >/dev/null 2>&1 \
-     && ! "$OTELCOL_SVC" components 2>/dev/null | grep -qE '^\s+- hostmetrics$|^\s+hostmetrics:|^hostmetrics$'; then
-    info "Active collector '$OTELCOL_SVC' is a Core build — hostmetrics receiver not compiled in."
-    info "Host-level panels (CPU/RAM/disk/network) will stay empty."
-    info "For host metrics on plain otelcol, run node_exporter as a sidecar"
-    info "(planned addition to monad-grafana — Prometheus naming: node_*)."
-    return
-  fi
-
-  warn "hostmetrics NOT enabled in $OTELCOL_CONFIG."
-  warn "Without it, these dashboard panels will be empty:"
-  warn "  CPU usage / Load average / Memory / Swap / Disk IO / Filesystem / Network"
-  warn "Reference: $PREFIX/docs/ENABLE_HOSTMETRICS.md (after install)"
-
-  if confirm_default_yes "Apply hostmetrics overlay now? (backs up otelcol config, restarts $OTELCOL_SVC)"; then
-    # apply_hostmetrics may return 1 if the active otelcol binary lacks the
-    # hostmetrics receiver (plain Core distribution). This is an EXPECTED
-    # optional-step refusal, not a fatal installer error — keep going.
-    # Without `|| true`, `set -e` at the top of this script would abort the
-    # whole install at this point.
-    apply_hostmetrics || warn "Hostmetrics overlay not applied — continuing install."
-  fi
-}
-
-apply_hostmetrics() {
-  local script
-  if [[ -f "$PREFIX/scripts/apply_hostmetrics_overlay.py" ]]; then
-    script="$PREFIX/scripts/apply_hostmetrics_overlay.py"
-  elif [[ -f "$(dirname "$0")/scripts/apply_hostmetrics_overlay.py" ]]; then
-    script="$(dirname "$0")/scripts/apply_hostmetrics_overlay.py"
-  else
-    err "scripts/apply_hostmetrics_overlay.py not found. Did clone fail?"
-    return 1
-  fi
-
-  # Pre-flight: confirm the active otelcol BINARY actually has the hostmetrics receiver
-  # compiled in, by asking it. Do NOT infer this from the distribution name: plain `otelcol`
-  # 0.139.0 — the Core build docs.monad.xyz mandates for VDP push — DOES list hostmetrics in
-  # `otelcol components`, and runs it (594 system_* series on our own node). The old prose here
-  # asserted the opposite and steered operators away from a receiver they already had.
-  # Probing is right either way; a build that genuinely lacks it would crash on restart.
-  if command -v "$OTELCOL_SVC" >/dev/null 2>&1; then
-    # The real output is `    - name: hostmetrics` under `receivers:`. The old pattern looked for
-    # `- hostmetrics`, which never matches — so the probe reported "receiver absent" on EVERY
-    # collector, the overlay was always skipped, and that false negative is what the docs then
-    # wrote down as fact. Accept the actual shape as well.
-    if ! "$OTELCOL_SVC" components 2>/dev/null \
-         | grep -qE '^[[:space:]]*-[[:space:]]*(name:[[:space:]]*)?hostmetrics[[:space:]]*$|^[[:space:]]*hostmetrics:'; then
-      err "Active collector '$OTELCOL_SVC' does NOT include the hostmetrics receiver."
-      err "  (Checked with '$OTELCOL_SVC components'. Availability varies by build and"
-      err "  version — plain otelcol 0.139.0 does include it, older or trimmed builds may not.)"
-      err "  Skipping overlay to avoid breaking the running collector."
-      err ""
-      err "  Recommended path: install node_exporter as a sidecar — host metrics"
-      err "  arrive on :9100 (Prometheus naming, scraped by our prometheus.yml)."
-      err "  See docs/ENABLE_HOSTMETRICS.md (alternative paths section)."
-      return 1
-    fi
-  else
-    warn "Cannot find $OTELCOL_SVC binary on PATH — proceeding but verify after restart."
-  fi
-
-  # Need PyYAML for safe edit; fall back gracefully if unavailable
-  if ! python3 -c 'import yaml' 2>/dev/null; then
-    info "Installing python3-yaml for safe config edit…"
-    apt-get install -y python3-yaml >> "$LOG_FILE" 2>&1 || warn "python3-yaml install failed — script will use text fallback."
-  fi
-
-  python3 "$script" "$OTELCOL_CONFIG" || { err "overlay script failed"; return 1; }
-
-  info "Restarting $OTELCOL_SVC…"
-  systemctl restart "$OTELCOL_SVC"
-  sleep 5
-
-  if systemctl is-active --quiet "$OTELCOL_SVC"; then
-    ok "$OTELCOL_SVC restarted."
-  else
-    err "$OTELCOL_SVC failed to restart after applying hostmetrics overlay!"
-    err "  Restoring config from most-recent backup to bring the collector back up…"
-    # Find newest backup created by the overlay script.
-    local latest_bak
-    latest_bak=$(ls -t "${OTELCOL_CONFIG}".bak.* 2>/dev/null | head -1) || true  # no backup: ls fails, and under pipefail + set -e that ended the script
-    if [[ -n "$latest_bak" ]]; then
-      cp -a "$latest_bak" "$OTELCOL_CONFIG"
-      systemctl restart "$OTELCOL_SVC"
-      sleep 3
-      if systemctl is-active --quiet "$OTELCOL_SVC"; then
-        ok "Restored $OTELCOL_CONFIG from $latest_bak — $OTELCOL_SVC is up again."
-      else
-        err "Restore failed too. Manual recovery required:"
-        err "  sudo cp $latest_bak $OTELCOL_CONFIG && sudo systemctl restart $OTELCOL_SVC"
-      fi
-    else
-      err "No backup found at ${OTELCOL_CONFIG}.bak.* — manual recovery needed."
-    fi
-    err "Diagnostic: journalctl -u $OTELCOL_SVC --since '2 min ago'"
-    return 1
-  fi
-
-  # Verify hostmetrics now appearing
-  sleep 5
-  local n
-  n=$(curl -fsS -m 3 http://127.0.0.1:8889/metrics 2>/dev/null | grep -c '^system_cpu_' || true)
-  if [[ "${n:-0}" -gt 0 ]]; then
-    ok "hostmetrics confirmed — $n system_cpu_* series exposed."
-  else
-    warn "system_cpu_* still not in :8889 — check 'docker logs prometheus' or otelcol journal."
-  fi
-}
-
 # ===== Install steps =====
 
 detect_monad_network() {
@@ -664,6 +492,14 @@ detect_monad_network() {
   esac
 }
 
+read_native_settings() {
+  local settings="$PREFIX/.env"
+  if [[ -f "$settings" ]]; then
+    MONITOR_RPC_METRICS="${MONITOR_RPC_METRICS:-$(sed -n 's/^MONITOR_RPC_METRICS=//p' "$settings")}"
+    VALIDATOR_SECP="${VALIDATOR_SECP:-$(sed -n 's/^VALIDATOR_SECP=//p' "$settings")}"
+  fi
+}
+
 configure_prometheus() {
   local prom="$PREFIX/prometheus/prometheus.yml"
   local h
@@ -672,6 +508,24 @@ configure_prometheus() {
   if grep -q 'host: monad-node' "$prom"; then
     sed -i "s/host: monad-node/host: ${h//\//\\/}/" "$prom"
     ok "Prometheus external_labels: host=$h"
+  fi
+
+  local key_file="${NODE_PUBKEY_FILE:-/home/monad/pubkey-secp-bls}"
+  read_native_settings
+  MONITOR_RPC_METRICS="${MONITOR_RPC_METRICS:-1}"
+  case "$MONITOR_RPC_METRICS" in
+    1) ;;
+    0) sed -i '/^  - job_name: monad-rpc$/,/^$/d' "$prom"
+       sed -i '/^          or absent(up{job="monad-rpc"})$/d' "$PREFIX/prometheus/alerts.yml" ;;
+    *) fatal "MONITOR_RPC_METRICS must be 1 or 0." ;;
+  esac
+  local key="$VALIDATOR_SECP"
+  if [[ -z "$key" && -z "$NODE_HOST" && -r "$key_file" ]]; then
+    key=$(awk '/Secp public key:/ {n++; sub(/^.*Secp public key:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); k=$0} END {if (n==1) print k}' "$key_file")
+  fi
+  if [[ -n "$key" ]]; then
+    [[ "$key" =~ ^0[23][[:xdigit:]]{64}$ ]] || fatal "Expected a 33-byte compressed consensus public key."
+    sed -i "s/# secp_key: public-identity/secp_key: '${key,,}'/" "$prom"
   fi
 
   # Auto-detect testnet vs mainnet via eth_chainId on the local Monad RPC,
@@ -754,6 +608,8 @@ env_upsert() {
 generate_env() {
   if [[ -f "$PREFIX/.env" ]]; then
     info "Keeping existing $PREFIX/.env (password preserved), refreshing endpoint keys."
+    env_upsert MONITOR_RPC_METRICS "${MONITOR_RPC_METRICS:-1}"
+    env_upsert VALIDATOR_SECP "$VALIDATOR_SECP"
     env_upsert LOCAL_RPC_URL  "$LOCAL_RPC_URL"
     env_upsert PUBLIC_RPC_URL "$PUBLIC_RPC_URL"
     return
@@ -763,6 +619,8 @@ generate_env() {
   (umask 077; cat > "$PREFIX/.env" <<EOF
 # Auto-generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
 GF_SECURITY_ADMIN_PASSWORD=$pass
+MONITOR_RPC_METRICS=${MONITOR_RPC_METRICS:-1}
+VALIDATOR_SECP=$VALIDATOR_SECP
 LOCAL_RPC_URL=$LOCAL_RPC_URL
 PUBLIC_RPC_URL=$PUBLIC_RPC_URL
 EOF
@@ -798,12 +656,23 @@ start_stack() {
   ok "Containers started."
 }
 
+# Native endpoints may already have a catch-all deny; put only the trusted source ahead of it.
+allow_native_metrics() {
+  local source="$1" label="$2" port
+  local ports=(9143)
+  [[ "${MONITOR_RPC_METRICS:-1}" == 0 ]] || ports+=(9144)
+  for port in "${ports[@]}"; do
+    ufw prepend allow from "$source" to any port "$port" proto tcp comment "$label → node metrics" >> "$LOG_FILE" 2>&1 \
+      || fatal "Cannot allow $source to reach native metrics on :$port."
+  done
+}
+
 setup_ufw() {
   if ! command -v ufw >/dev/null || ! ufw status >/dev/null 2>&1; then
     if (( PUBLIC_ACCESS == 1 )); then
       warn "ufw is NOT active, but --public bound Grafana to 0.0.0.0:3000 — the web UI (admin login + generated password, plain HTTP) is reachable from ANYWHERE with no firewall. Enable a firewall and allow only trusted IPs to :3000, or drop --public to bind 127.0.0.1."
     else
-      info "ufw not active — skipping firewall step. If you use iptables/nftables/firewalld, manually allow docker-bridge → :8889 and :8080."
+      info "ufw not active — skipping firewall step. If you use iptables/nftables/firewalld, manually allow docker-bridge → :9143, :9144, :9100 and :8080."
     fi
     return
   fi
@@ -830,7 +699,7 @@ setup_ufw() {
   # this pipeline matches nothing, pipefail makes the assignment fail, and `set -e` ended the
   # whole installer here with no message and no rules added.
   _stale=$(ufw status numbered 2>/dev/null \
-           | grep -E 'monad-grafana → (otelcol|monad-rpc|node-exporter|node metrics)' \
+           | grep -E 'monad-grafana → (monad-rpc|node-exporter|node metrics)' \
            | grep -vF "$subnet" | grep -oE '^\[[ ]*[0-9]+\]' | grep -oE '[0-9]+' | sort -rn || true)
   if [[ -n "$_stale" ]]; then
     info "Removing UFW rules for a previous docker subnet (current is $subnet)…"
@@ -841,16 +710,11 @@ setup_ufw() {
     ok "Stale UFW rules removed."
   fi
 
-  info "Adding UFW allow rules: $subnet → :8889, :8080, :9100, :9143…"
-  ufw allow from "$subnet" to any port 8889 proto tcp comment 'monad-grafana → otelcol' >> "$LOG_FILE" 2>&1 || true
+  info "Adding UFW allow rules: $subnet → :8080, :9100 and native metrics…"
   ufw allow from "$subnet" to any port 8080 proto tcp comment 'monad-grafana → monad-rpc' >> "$LOG_FILE" 2>&1 || true
   ufw allow from "$subnet" to any port 9100 proto tcp comment 'monad-grafana → node-exporter' >> "$LOG_FILE" 2>&1 || true
-  # :9143 is the node's own metrics endpoint, read by the consensus-health exporter. The
-  # Foundation asks operators to deny it from everywhere else, and an appended allow would sit
-  # below that deny and never match — so prepend, which puts it first among the IPv4 rules.
-  ufw prepend allow from "$subnet" to any port 9143 proto tcp comment 'monad-grafana → node metrics' >> "$LOG_FILE" 2>&1 \
-    || ufw allow from "$subnet" to any port 9143 proto tcp comment 'monad-grafana → node metrics' >> "$LOG_FILE" 2>&1 || true
-  ok "UFW rules added for subnet $subnet (:8889, :8080, :9100, :9143)."
+  allow_native_metrics "$subnet" monad-grafana
+  ok "UFW rules added for subnet $subnet (:8080, :9100 and native metrics)."
 
   if (( PUBLIC_ACCESS == 1 )); then
     info "Opening UFW :3000/tcp (--public — Grafana reachable from anywhere)…"
@@ -867,20 +731,27 @@ verify() {
 
   local targets
   targets=$(curl -fsS http://127.0.0.1:9090/api/v1/targets 2>/dev/null || echo '{"data":{"activeTargets":[]}}')
-  local up_count down_count
-  up_count=$(echo "$targets" | python3 -c "import json,sys;print(sum(1 for t in json.load(sys.stdin)['data']['activeTargets'] if t['health']=='up'))" 2>/dev/null || echo 0)
-  down_count=$(echo "$targets" | python3 -c "import json,sys;print(sum(1 for t in json.load(sys.stdin)['data']['activeTargets'] if t['health']!='up'))" 2>/dev/null || echo 0)
-
-  if (( down_count > 0 )); then
-    warn "Some Prometheus targets DOWN:"
-    echo "$targets" | python3 -c "
-import json,sys
-for t in json.load(sys.stdin)['data']['activeTargets']:
-    if t['health']!='up':
-        print(f\"  {t['labels'].get('job')}: {(t.get('lastError') or '')[:100]}\")" >&2
+  if ! python3 -c '
+import json, sys
+expected = {"prometheus", "monad-bft", "monad-rpc-exporter", "node-exporter"}
+if sys.argv[1] == "1":
+    expected.add("monad-rpc")
+try:
+    data = json.load(sys.stdin)
+    targets = data["data"]["activeTargets"]
+    if data.get("status") != "success" or not isinstance(targets, list):
+        raise ValueError("invalid /targets response")
+    missing = expected - {t["labels"]["job"] for t in targets}
+    down = [t["labels"]["job"] for t in targets if t["health"] != "up"]
+except (ValueError, KeyError, TypeError) as exc:
+    sys.exit(f"Could not check Prometheus targets: {exc}")
+if missing or down:
+    sys.exit(f"Missing jobs: {sorted(missing)}; unhealthy jobs: {down}")
+' "${MONITOR_RPC_METRICS:-1}" <<< "$targets"; then
+    warn "Prometheus target verification failed. Check /targets."
     return 1
   fi
-  ok "All $up_count Prometheus targets UP."
+  ok "All configured Prometheus targets UP."
 
   # Rules that fire into nothing are worse than no rules: the stack looks monitored. Prometheus
   # here has no Alertmanager by design — delivery goes through monad-tg-bot, which polls
@@ -1064,7 +935,6 @@ do_install_all_in_one() {
   echo
   info "─── Optional but recommended ───────────────────────────"
   check_chrony
-  check_hostmetrics
   echo
   generate_env
   if grep -Fxq 'DEPLOY_ROLE=split-monitor' "$PREFIX/.env"; then
@@ -1091,6 +961,7 @@ do_install_monitor_side() {
   echo
   info "─── Remote node configuration ─────────────────────────"
   prompt_node_host
+  read_native_settings
   wait_for_node_side
   echo
   ok "Remote node $NODE_HOST is reachable (network: ${MONAD_NETWORK_DETECTED:-unknown})."
@@ -1212,7 +1083,7 @@ do_install_node_side() {
   info "─── Node-side preparation for remote monitoring ──────────"
   prompt_monitor_ip
 
-  # node-exporter will bind 0.0.0.0:9100 and we open RPC/otelcol to the monitor.
+  # node-exporter will bind 0.0.0.0:9100 and we open RPC and native metrics to the monitor.
   # Without an active firewall those ports (host CPU/mem/disk, RPC) are exposed
   # to the whole internet. Refuse to proceed unless UFW is active or the
   # operator explicitly opts out (e.g. they run an external/cloud firewall).
@@ -1237,11 +1108,11 @@ require_firewall_or_optout() {
   fi
   if [[ "${ALLOW_UNFIREWALLED:-0}" == "1" ]]; then
     warn "UFW inactive but ALLOW_UNFIREWALLED=1 — proceeding. Ensure an external"
-    warn "firewall restricts :9100/:8889/:8080${MONITOR_IP:+ to the monitor host ${MONITOR_IP}}."
+    warn "firewall restricts :9100/:9143/:9144/:8080${MONITOR_IP:+ to the monitor host ${MONITOR_IP}}."
     return 0
   fi
   fatal "UFW is not active. node-exporter binds 0.0.0.0:9100 (exposes host metrics)
-  and this step opens :8889/:8080 — leaving them world-reachable without a firewall.
+  and this step opens :9143/:9144/:8080 — leaving them world-reachable without a firewall.
   Enable UFW first:   sudo ufw --force enable
   Or, if you run an external/cloud firewall that already restricts these ports${MONITOR_IP:+ to ${MONITOR_IP}},
   re-run with:   ALLOW_UNFIREWALLED=1 sudo ./install.sh"
@@ -1300,23 +1171,22 @@ EOF
 configure_ufw_for_monitor() {
   local monitor="$1"
   if ! command -v ufw >/dev/null || ! ufw status >/dev/null 2>&1; then
-    warn "ufw not active. Manually allow ${monitor} → :8889, :9100, :8080, :9143 on your firewall."
+    warn "ufw not active. Manually allow ${monitor} → :9100, :8080, :9143 and (if enabled) :9144 on your firewall."
     return
   fi
-  info "Adding UFW allow rules: ${monitor} → :8889, :9100, :8080…"
-  ufw allow from "$monitor" to any port 8889 proto tcp comment 'monad-grafana monitor → otelcol' >> "$LOG_FILE" 2>&1 || true
+  info "Adding UFW allow rules: ${monitor} → :9100, :8080 and native metrics…"
   ufw allow from "$monitor" to any port 9100 proto tcp comment 'monad-grafana monitor → node-exporter' >> "$LOG_FILE" 2>&1 || true
   ufw allow from "$monitor" to any port 8080 proto tcp comment 'monad-grafana monitor → monad-rpc' >> "$LOG_FILE" 2>&1 || true
-  # Same endpoint and the same deny as in setup_ufw: prepend so the monitor's consensus-health
-  # exporter (CH_ENDPOINT pointed at this node) is not shadowed by a deny on :9143.
-  ufw prepend allow from "$monitor" to any port 9143 proto tcp comment 'monad-grafana monitor → node metrics' >> "$LOG_FILE" 2>&1 \
-    || ufw allow from "$monitor" to any port 9143 proto tcp comment 'monad-grafana monitor → node metrics' >> "$LOG_FILE" 2>&1 || true
+  allow_native_metrics "$monitor" "monad-grafana monitor"
   ok "UFW rules added for monitor ${monitor}."
 }
 
 selftest_node_side() {
   info "Self-test from this host..."
-  probe_http "http://127.0.0.1:8889/metrics" && ok "  :8889 (otelcol) OK" || warn "  :8889 not responding locally"
+  probe_http "http://127.0.0.1:9143/metrics" && ok "  :9143 (BFT) OK" || warn "  :9143 not responding locally"
+  if [[ "${MONITOR_RPC_METRICS:-1}" != 0 ]]; then
+    probe_http "http://127.0.0.1:9144/metrics" && ok "  :9144 (RPC) OK" || warn "  :9144 not responding locally"
+  fi
   probe_http "http://127.0.0.1:9100/metrics" && ok "  :9100 (node-exporter) OK" || warn "  :9100 not responding locally"
   probe_http "http://127.0.0.1:8080" && ok "  :8080 (monad-rpc) OK" || warn "  :8080 not responding locally (RPC unused if monad-rpc.service inactive)"
 }
@@ -1339,9 +1209,11 @@ EOF
 }
 
 do_enable_hostmetrics() {
-  detect_otelcol || fatal "OTel collector not detected — cannot apply overlay."
-  info "Applying hostmetrics overlay to $OTELCOL_CONFIG…"
-  apply_hostmetrics
+  local url="http://127.0.0.1:9090/api/v1/query"
+  curl -fsS --max-time 5 --get --data-urlencode 'query=node_load1{job="node-exporter"}' "$url" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="success" and d["data"]["result"] else 1)' \
+    || fatal "Host metrics unavailable. Check the node-exporter target in Prometheus."
+  ok "Host metrics available from node_exporter."
 }
 
 do_upgrade() {
@@ -1386,6 +1258,8 @@ do_upgrade() {
   else
     configure_prometheus
   fi
+  env_upsert MONITOR_RPC_METRICS "$MONITOR_RPC_METRICS"
+  env_upsert VALIDATOR_SECP "$VALIDATOR_SECP"
   info "Pulling latest images…"
   (cd "$PREFIX" && docker compose pull) >> "$LOG_FILE" 2>&1
   info "Recreating containers…"
@@ -1394,7 +1268,7 @@ do_upgrade() {
   # didn't change — but prometheus reads its config file from a bind-mount,
   # so we need to force-restart it to pick up our just-rewritten external_labels.
   info "Restarting prometheus to load updated external_labels…"
-  (cd "$PREFIX" && docker compose restart prometheus) >> "$LOG_FILE" 2>&1
+  (cd "$PREFIX" && docker compose up -d --no-deps --force-recreate prometheus) >> "$LOG_FILE" 2>&1
   # --upgrade never touched the firewall, so an upgrade that changes the docker bridge subnet
   # (e.g. the pinned subnet introduced in this repo) left every allow rule pointing at the old
   # range and silently killed scraping. setup_ufw is idempotent and now also removes rules for
@@ -1443,12 +1317,7 @@ do_uninstall() {
     fi
   fi
 
-  # Node-side leftovers. --uninstall used to remove only the containers, the compose project
-  # and the ufw rules, silently leaving behind everything installed ON the host: the
-  # prometheus-node-exporter package with our systemd override (whose `Environment=` replaces
-  # the distro ARGS from /etc/default/), and the hostmetrics block written into the otelcol
-  # config. An operator who "uninstalled" still had a listening exporter and a modified
-  # collector config.
+  # The split node-side installer can configure the host node_exporter service.
   if systemctl list-unit-files 2>/dev/null | grep -q '^prometheus-node-exporter'; then
     if confirm "Also remove the host prometheus-node-exporter and our systemd override?"; then
       local ne_override=/etc/systemd/system/prometheus-node-exporter.service.d/override.conf
@@ -1460,23 +1329,6 @@ do_uninstall() {
       fi
       systemctl restart prometheus-node-exporter 2>/dev/null || true
       ok "prometheus-node-exporter restored to distro configuration (package kept)."
-    fi
-  fi
-
-  local otel_cfg=""
-  for c in /etc/otelcol-contrib/config.yaml /etc/otelcol/config.yaml; do
-    [[ -f "$c" ]] && grep -qE '^\s+hostmetrics\s*:' "$c" 2>/dev/null && { otel_cfg="$c"; break; }
-  done
-  if [[ -n "$otel_cfg" ]]; then
-    local newest_bak
-    newest_bak=$(ls -t "${otel_cfg}".bak.* 2>/dev/null | head -1) || true  # no backup: ls fails, and under pipefail + set -e that ended the script
-    if [[ -n "$newest_bak" ]] && confirm "Restore $otel_cfg from $newest_bak (removes the hostmetrics overlay)?"; then
-      cp -a "$newest_bak" "$otel_cfg"
-      local svc; svc=$([[ "$otel_cfg" == *otelcol-contrib* ]] && echo otelcol-contrib || echo otelcol)
-      systemctl restart "$svc" 2>/dev/null || true
-      ok "Restored $otel_cfg and restarted $svc."
-    elif [[ -z "$newest_bak" ]]; then
-      warn "hostmetrics overlay present in $otel_cfg but no .bak.* to restore — remove it manually."
     fi
   fi
 

@@ -31,14 +31,18 @@ groups:
             live sessions are gone — the node is isolated.
 
       # Scrape target down — metrics stopped flowing entirely.
-      - alert: MonadOtelcolDown
-        expr: up{job="monad-otelcol"} == 0
+      - alert: MonadNativeMetricsDown
+        expr: |-
+          (up{job=~"monad-bft|monad-rpc"} == 0)
+          or absent(up{job="monad-bft"})
+          or absent(up{job="monad-rpc"})
         for: 3m
         labels:
           severity: critical
+          service: "{{ $labels.job }}"
         annotations:
-          summary: "Monad otelcol metrics endpoint is down"
-          description: "Prometheus cannot scrape host.docker.internal:8889 for 3m."
+          summary: "Monad {{ $labels.job }} metrics unavailable"
+          description: "Prometheus has no healthy scrape for {{ $labels.job }} for 3 minutes."
 
       # Secondary RaptorCast upstreams feed full nodes. Active validators
       # receive proposals through primary RaptorCast. A missing role metric
