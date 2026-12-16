@@ -329,3 +329,22 @@ groups:
           summary: "Execution trailing consensus ({{ $value | humanizePercentage }} of blocks)"
           description: >-
             The deferred-execution gap is widening. Provisional threshold.
+
+  - name: monad-udp
+    rules:
+      - alert: MonadUdpUnknownHigh
+        expr: (monad_udp_unknown_last_minute > 120) and (time() - monad_udp_window_end_seconds < 150)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Sustained unknown authenticated UDP addresses
+          description: More than 120 BFT warnings per minute for 5 minutes. Check peer discovery and authenticated UDP connectivity.
+      - alert: MonadUdpCollectorStale
+        expr: time() - monad_udp_window_end_seconds > 180
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Monad UDP journal collector is stale
+          description: Check monad-udp-exporter.timer and journal access on the node.

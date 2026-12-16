@@ -1,0 +1,17 @@
+[Unit]
+Description=Count Monad BFT authenticated UDP warnings for node_exporter
+After=systemd-journald.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/monad-udp-exporter
+TimeoutStartSec=40s
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/node_exporter/textfile

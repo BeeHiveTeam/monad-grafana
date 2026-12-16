@@ -897,16 +897,20 @@ install_triedb_exporter() (
       assets="$stage/source"
     fi
   fi
-  for file in scripts/triedb-textfile-exporter.sh systemd/monad-triedb-exporter.{service,timer}; do
+  for file in scripts/{triedb-textfile-exporter,udp-journal-exporter}.sh systemd/monad-{triedb,udp}-exporter.{service,timer}; do
     [[ -f "$assets/$file" ]] || fatal "Missing TrieDB exporter asset: $assets/$file"
   done
   install -m 0755 "$assets/scripts/triedb-textfile-exporter.sh" "$dst"
+  install -m 0755 "$assets/scripts/udp-journal-exporter.sh" /usr/local/bin/monad-udp-exporter
+  install -m 0644 "$assets/systemd/monad-udp-exporter.service" /etc/systemd/system/
+  install -m 0644 "$assets/systemd/monad-udp-exporter.timer" /etc/systemd/system/
   mkdir -p /var/lib/node_exporter/textfile
   install -m 0644 "$assets/systemd/monad-triedb-exporter.service" /etc/systemd/system/
   install -m 0644 "$assets/systemd/monad-triedb-exporter.timer"   /etc/systemd/system/
   systemctl daemon-reload
-  systemctl enable --now monad-triedb-exporter.timer >> "$LOG_FILE" 2>&1
+  systemctl enable --now monad-triedb-exporter.timer monad-udp-exporter.timer >> "$LOG_FILE" 2>&1
   # Run once now so the metric exists immediately rather than at the next tick.
+  systemctl start monad-udp-exporter.service >> "$LOG_FILE" 2>&1 || warn "Check monad-udp-exporter.service"
   systemctl start monad-triedb-exporter.service >> "$LOG_FILE" 2>&1 || true
   if [[ -s /var/lib/node_exporter/textfile/monad_triedb.prom ]]; then
     ok "TrieDB exporter installed (timer every 1m)"
@@ -1332,6 +1336,12 @@ do_uninstall() {
     fi
   fi
 
+  if [[ -f /etc/systemd/system/monad-udp-exporter.timer ]] && confirm "Remove the UDP journal collector?"; then
+    systemctl disable --now monad-udp-exporter.timer >> "$LOG_FILE" 2>&1 || true
+    systemctl stop monad-udp-exporter.service >> "$LOG_FILE" 2>&1 || true
+    rm -f /etc/systemd/system/monad-udp-exporter.{timer,service} /usr/local/bin/monad-udp-exporter /var/lib/node_exporter/textfile/monad_udp.prom
+    systemctl daemon-reload
+  fi
   # The TrieDB exporter is installed outside $PREFIX, so removing the stack left an enabled
   # root timer polling monad-mpt on the live device every minute, forever.
   if systemctl list-unit-files 2>/dev/null | grep -q '^monad-triedb-exporter'; then

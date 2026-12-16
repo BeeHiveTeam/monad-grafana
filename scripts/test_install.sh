@@ -50,7 +50,7 @@ LOG_FILE="$work/install.log"
     echo "$dest" >"$work/staged-path"
   }
   install_triedb_exporter
-  for file in triedb-textfile-exporter.sh monad-triedb-exporter.service monad-triedb-exporter.timer; do
+  for file in udp-journal-exporter.sh monad-udp-exporter.service monad-udp-exporter.timer triedb-textfile-exporter.sh monad-triedb-exporter.service monad-triedb-exporter.timer; do
     [[ -s "$work/deployed-$file" ]]
   done
   [[ ! -e $(cat "$work/staged-path") ]]

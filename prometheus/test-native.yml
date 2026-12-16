@@ -33,3 +33,30 @@ tests:
             exp_annotations:
               summary: Monad monad-bft metrics unavailable
               description: Prometheus has no healthy scrape for monad-bft for 3 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'monad_udp_unknown_last_minute{job="node-exporter"}'
+        values: '120 121 121 121 121 121 121 121 121 121 121 121'
+      - series: 'monad_udp_window_end_seconds{job="node-exporter"}'
+        values: '0 60 120 180 240 300 360 360 360 360 360 360'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MonadUdpUnknownHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: MonadUdpUnknownHigh
+        exp_alerts:
+          - exp_labels: {job: node-exporter, severity: warning}
+            exp_annotations:
+              summary: Sustained unknown authenticated UDP addresses
+              description: More than 120 BFT warnings per minute for 5 minutes. Check peer discovery and authenticated UDP connectivity.
+      - eval_time: 9m
+        alertname: MonadUdpUnknownHigh
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: MonadUdpCollectorStale
+        exp_alerts:
+          - exp_labels: {job: node-exporter, severity: warning}
+            exp_annotations:
+              summary: Monad UDP journal collector is stale
+              description: Check monad-udp-exporter.timer and journal access on the node.

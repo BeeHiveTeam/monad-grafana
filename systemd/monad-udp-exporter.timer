@@ -1,0 +1,9 @@
+[Unit]
+Description=Sample the previous minute of Monad BFT logs
+
+[Timer]
+OnCalendar=*-*-* *:*:05
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
