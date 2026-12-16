@@ -18,7 +18,8 @@ jobs:
       - name: Python compiles
         run: python3 -m py_compile exporter/*.py
       - name: Dashboard is valid JSON
-        run: python3 -m json.tool grafana/dashboards/monad-overview.json >/dev/null
+        run: |
+          python3 -m json.tool grafana/dashboards/monad-overview.json >/dev/null
           python3 scripts/test_dashboard.py
       - name: Prometheus accepts the rules and the config
         # The image docker-compose.yml runs, so what passes here is what Prometheus loads.
