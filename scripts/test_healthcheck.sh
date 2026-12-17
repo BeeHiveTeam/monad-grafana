@@ -14,6 +14,7 @@ cat >"$work/curl" <<'STUB'
 for url do :; done
 case "$url" in
   */targets) echo '{"data":{"activeTargets":[{"labels":{"job":"fixture"},"health":"up"}]}}';;
+  */rules) if [ "$MOCK_DOCKER" = empty ]; then echo '{"status":"success","data":{"groups":[]}}'; else echo '{"status":"success","data":{"groups":[{"rules":[{"name":"MonadNativeMetricsDown","health":"ok"}]}]}}'; fi ;;
   */alertmanagers) echo '{"data":{"activeAlertmanagers":[{}]}}';;
   *sync_gap_blocks) printf '{"data":{"result":%s}}\n' "$MOCK_GAP";;
   *query*) echo '{"data":{"result":[{"value":[0,"2"]}]}}';;
@@ -29,7 +30,7 @@ bash "$here/healthcheck.sh" --json >"$work/result"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["overall"] == d["checks"]["sync.gap"]["status"] == "ok"' "$work/result"
 export MOCK_DOCKER=empty MOCK_GAP='[]'
 if bash "$here/healthcheck.sh" --json >"$work/result"; then exit 1; fi
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["overall"] == d["checks"]["container.grafana"]["status"] == d["checks"]["sync.gap"]["status"] == "fail"' "$work/result"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["overall"] == d["checks"]["alert.rules"]["status"] == d["checks"]["container.grafana"]["status"] == d["checks"]["sync.gap"]["status"] == "fail"' "$work/result"
 
 if bash "$here/healthcheck.sh" --quiet >"$work/quiet-out" 2>"$work/quiet-err"; then exit 1; fi
 [[ ! -s "$work/quiet-out" ]]

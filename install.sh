@@ -756,11 +756,28 @@ if missing or down:
   # Rules that fire into nothing are worse than no rules: the stack looks monitored. Prometheus
   # here has no Alertmanager by design — delivery goes through monad-tg-bot, which polls
   # /api/v1/alerts and forwards state transitions to Telegram. Say so out loud, because an
-  # operator installing only this repo would otherwise never learn that 17 loaded rules have no
+  # operator installing only this repo would otherwise never learn that loaded rules have no
   # recipient.
-  local _rules _am
-  _rules=$(curl -fsS -m 3 "http://127.0.0.1:9090/api/v1/rules" 2>/dev/null \
-           | python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(len(g["rules"]) for g in d["data"]["groups"]))' 2>/dev/null || echo 0)
+  # After reload a rule may be "unknown" until its first 15s evaluation.
+  local _rules _am attempt
+  for attempt in 1 2 3 4 5; do
+    if _rules=$(curl -fsS -m 3 "http://127.0.0.1:9090/api/v1/rules" 2>/dev/null |
+    python3 -c 'import json,sys
+d=json.load(sys.stdin)
+rules=[r for g in d["data"]["groups"] for r in g["rules"]]
+if d.get("status")!="success" or not rules or any(r.get("health")!="ok" for r in rules):
+    sys.exit(1)
+if not any(r.get("name")=="MonadNativeMetricsDown" for r in rules):
+    sys.exit(1)
+print(len(rules))'); then
+      break
+    fi
+    if (( attempt == 5 )); then
+      warn "Cannot verify healthy Monad alert rules. Inspect /rules before relying on alerts."
+      return 1
+    fi
+    sleep 5
+  done
   _am=$(curl -fsS -m 3 "http://127.0.0.1:9090/api/v1/alertmanagers" 2>/dev/null \
         | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["data"]["activeAlertmanagers"]))' 2>/dev/null || echo 0)
   if (( _am > 0 )); then
@@ -949,7 +966,7 @@ do_install_all_in_one() {
   start_stack
   setup_ufw
   install_triedb_exporter
-  verify || warn "Verification incomplete — check Grafana manually after a minute."
+  verify || { warn "Verification incomplete. Recheck targets and rules."; return 1; }
   print_access
 }
 
@@ -984,7 +1001,7 @@ do_install_monitor_side() {
   if (( PUBLIC_ACCESS == 1 )); then
     setup_ufw_grafana_only
   fi
-  verify || warn "Verification incomplete — check Grafana manually after a minute."
+  verify || { warn "Verification incomplete. Recheck targets and rules."; return 1; }
   print_access
 }
 
@@ -1282,7 +1299,7 @@ do_upgrade() {
     install_triedb_exporter
   fi
   ok "Upgraded."
-  verify || true
+  verify || return 1
 }
 
 do_uninstall() {

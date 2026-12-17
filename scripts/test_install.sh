@@ -122,7 +122,13 @@ grep -Fq 'or absent(up{job="monad-bft"})' "$PREFIX/prometheus/alerts.yml"
   curl() {
     case "${!#}" in
       */targets) printf '%s' "$payload" ;;
-      */rules) echo '{"data":{"groups":[]}}' ;;
+      */rules)
+        if [[ -e "$work/first-evaluation" ]]; then
+          mv "$work/first-evaluation" "$work/evaluated"
+          echo '{"status":"success","data":{"groups":[{"rules":[{"name":"MonadNativeMetricsDown","health":"unknown"}]}]}}'
+        else
+          echo "${rules:-invalid}"
+        fi ;;
       */alertmanagers) echo '{"data":{"activeAlertmanagers":[{}]}}' ;;
     esac
   }
@@ -131,5 +137,11 @@ grep -Fq 'or absent(up{job="monad-bft"})' "$PREFIX/prometheus/alerts.yml"
   payload=$(python3 -c 'import json; print(json.dumps({"status":"success","data":{"activeTargets":[{"labels":{"job":j},"health":"up"} for j in ("prometheus","monad-bft","node-exporter","monad-rpc-exporter")]}}))')
   if verify; then exit 1; fi
   MONITOR_RPC_METRICS=0
+  for rules in invalid '{"status":"success","data":{"groups":[{"rules":[{"name":"Unrelated","health":"ok"}]}]}}' '{"status":"success","data":{"groups":[]}}' '{"status":"success","data":{"groups":[{"rules":[{"name":"MonadNativeMetricsDown","health":"err"}]}]}}'; do
+    if verify; then exit 1; fi
+  done
+  rules='{"status":"success","data":{"groups":[{"rules":[{"name":"MonadNativeMetricsDown","health":"ok"}]}]}}'
+  touch "$work/first-evaluation"
   verify
+  test -e "$work/evaluated"
 )

@@ -201,12 +201,15 @@ After install, run anytime:
 # ✓ target.prometheus
 # ✓ sync.gap: 0 blocks
 # ✓ block.age: 4s
+# ✓ alert.rules
 # ✓ grafana.health
 
 ./scripts/healthcheck.sh --quiet --json   # CI / cron / piped
 ```
 
-Returns exit `0` if everything is healthy, `1` otherwise. Cron example:
+The check exits with `0` for a healthy stack and `1` on failure. The `alert.rules` check requires `MonadNativeMetricsDown` and a successful evaluation of every loaded rule. A firing rule can still be healthy. Check alert delivery separately through the Telegram bridge or Alertmanager.
+
+Cron example:
 
 ```cron
 */5 * * * * /opt/monad-grafana/scripts/healthcheck.sh --quiet 2>&1 | logger -t monad-mon
@@ -260,6 +263,8 @@ monad-grafana/
 **TxPool · Raptorcast** — tracked txs · tracked addresses · insert/sec · drop reasons · UDP rx/tx bytes · broadcast latency p99
 
 **Errors / failures** — 14 validation error types · 6 wireauth error types · blocksync failures · statesync · blocktree · network errors · raptorcast recv errors · consensus timeouts/failures
+
+**WireAuth** — Six charts show error rates, session errors, queued and resolved messages, the share dropped, timeouts and consensus activity over five minutes. The dropped share is calculated as dropped / (sent + dropped). Idle periods have no ratio. Compare these charts with voting and block activity before diagnosing an impact on consensus.
 
 **Consensus health** — TC round ratio · execution lag rate · round recovery rate · out-of-order proposals · consensus stress over time · signal state (-1 skip / 0 ok / 1 warn / 2 crit)
 

@@ -3474,6 +3474,281 @@
         }
       },
       "id": 92
+    },
+    {
+      "id": 93,
+      "type": "row",
+      "title": "WireAuth · UDP and session buffers",
+      "gridPos": {
+        "x": 0,
+        "y": 138,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 94,
+      "type": "timeseries",
+      "title": "WireAuth errors · 5m",
+      "description": "Error share per operation. Idle operations have no ratio.",
+      "gridPos": {
+        "x": 0,
+        "y": 139,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_error_decrypt[5m])) / (sum without (service_version) (rate(monad_wireauth_udp_api_decrypt[5m])) > 0)",
+          "legendFormat": "Decrypt",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_error_dispatch_control[5m])) / (sum without (service_version) (rate(monad_wireauth_udp_api_dispatch_control[5m])) > 0)",
+          "legendFormat": "Dispatch control",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        }
+      }
+    },
+    {
+      "id": 95,
+      "type": "timeseries",
+      "title": "Session errors/min · 5m",
+      "description": "Counts of WireAuth errors by category. Categories may overlap.",
+      "gridPos": {
+        "x": 12,
+        "y": 139,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_error_decrypt[5m])) * 60",
+          "legendFormat": "Decrypt",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_error_dispatch_control[5m])) * 60",
+          "legendFormat": "Dispatch control",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_error_session_index_not_found[5m])) * 60",
+          "legendFormat": "Session index missing",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        }
+      }
+    },
+    {
+      "id": 96,
+      "type": "timeseries",
+      "title": "Initiator buffer · messages/min",
+      "description": "Messages queued, sent or dropped during session establishment.",
+      "gridPos": {
+        "x": 0,
+        "y": 147,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_initiator_buffered_messages[5m])) * 60",
+          "legendFormat": "Buffered",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_initiator_messages_sent_from_buffer[5m])) * 60",
+          "legendFormat": "Sent",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_initiator_messages_dropped_from_buffer[5m])) * 60",
+          "legendFormat": "Dropped",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        }
+      }
+    },
+    {
+      "id": 97,
+      "type": "timeseries",
+      "title": "Dropped share of resolved buffer · 5m",
+      "description": "Dropped / (sent + dropped). No value when there are no resolved messages.",
+      "gridPos": {
+        "x": 12,
+        "y": 147,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum without (service_version) (rate(monad_wireauth_udp_initiator_messages_dropped_from_buffer[5m])) / ((sum without (service_version) (rate(monad_wireauth_udp_initiator_messages_dropped_from_buffer[5m])) + sum without (service_version) (rate(monad_wireauth_udp_initiator_messages_sent_from_buffer[5m]))) > 0)",
+          "legendFormat": "Dropped share",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        }
+      }
+    },
+    {
+      "id": 98,
+      "type": "timeseries",
+      "title": "Timeouts and certificates/min · 5m",
+      "description": "Local timeouts and rounds entered with timeout certificates.",
+      "gridPos": {
+        "x": 0,
+        "y": 155,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum without (service_version) (rate(monad_state_consensus_events_local_timeout[5m])) * 60",
+          "legendFormat": "Local timeout",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum without (service_version) (rate(monad_state_consensus_events_enter_new_round_tc[5m])) * 60",
+          "legendFormat": "Timeout certificate",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        }
+      }
+    },
+    {
+      "id": 99,
+      "type": "timeseries",
+      "title": "Consensus activity/min · 5m",
+      "description": "Consensus events on the monitored node.",
+      "gridPos": {
+        "x": 12,
+        "y": 155,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum without (service_version) (rate(monad_state_consensus_events_handle_proposal[5m])) * 60",
+          "legendFormat": "Proposals handled",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum without (service_version) (rate(monad_state_consensus_events_created_vote[5m])) * 60",
+          "legendFormat": "Votes created",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "sum without (service_version) (rate(monad_state_consensus_events_commit_block[5m])) * 60",
+          "legendFormat": "Blocks committed",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic-by-name"
+          }
+        }
+      }
     }
   ],
   "refresh": "15s",

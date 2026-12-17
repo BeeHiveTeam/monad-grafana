@@ -137,7 +137,19 @@ else
   check "block.age" "fail" "query failed (Prometheus unreachable?)"
 fi
 
-# 5b. Alert delivery. 17 loaded rules with no recipient is a stack that looks monitored and
+# Verify evaluation separately from the delivery channel.
+if curl -fsS -m 3 "$PROM/api/v1/rules" 2>/dev/null | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+rules=[r for g in d["data"]["groups"] for r in g["rules"]]
+sys.exit(0 if d.get("status")=="success" and any(r.get("name")=="MonadNativeMetricsDown" for r in rules)
+    and all(r.get("health")=="ok" for r in rules) else 1)' 2>/dev/null; then
+  check "alert.rules" "ok"
+else
+  check "alert.rules" "fail" "Monad alerts missing, unhealthy or unreadable"
+fi
+
+# 5b. Alert delivery. Loaded rules with no recipient is a stack that looks monitored and
 # is not: Prometheus keeps them in "firing" and nobody hears. There is no Alertmanager here by
 # design — monad-tg-bot polls /api/v1/alerts and forwards to Telegram.
 am=$(curl -fsS -m 3 "$PROM/api/v1/alertmanagers" 2>/dev/null \

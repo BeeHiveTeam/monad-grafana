@@ -23,3 +23,18 @@ for panel in panels:
             assert expr.startswith('max without (service_version)')
 assert 'secondary_publisher_current_group_size' in by_id[17]['targets'][0]['expr']
 assert by_id[90]['targets'][0]['expr'] == by_id[92]['targets'][0]['expr']
+
+# Keep rates per instance across version changes and avoid reporting idle periods as zero loss.
+assert by_id[93]['type'] == 'row'
+for panel_id in range(94, 100):
+    panel = by_id[panel_id]
+    assert panel['type'] == 'timeseries'
+    assert panel['targets']
+    for target in panel['targets']:
+        assert target['datasource']['uid'] == '${datasource}'
+        assert 'sum without (service_version) (rate(monad_' in target['expr']
+        if panel_id in (94, 97):
+            assert panel['fieldConfig']['defaults']['unit'] == 'percentunit'
+            assert ' > 0)' in target['expr']
+assert 'messages_dropped_from_buffer' in by_id[97]['targets'][0]['expr']
+assert 'messages_sent_from_buffer' in by_id[97]['targets'][0]['expr']
